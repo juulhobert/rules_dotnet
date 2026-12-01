@@ -9,19 +9,6 @@ load(
     "register_tfms",
 )
 
-toolchain_type(
-    name = "toolchain_type",
-    visibility = ["//visibility:public"],
-)
-
-# The SDK rules_dotnet builds its own tools with: the apphost shimmer and the
-# C# compiler worker. Kept apart from `toolchain_type` so the SDK the user
-# registers cannot decide what those are built with, or against.
-toolchain_type(
-    name = "bootstrap_toolchain_type",
-    visibility = ["//visibility:public"],
-)
-
 resolved_toolchain(
     name = "resolved_toolchain",
     # Marked manual so that `bazel test //...` passes
@@ -42,10 +29,14 @@ bzl_library(
         "//dotnet/private/rules/blazor:app",
         "//dotnet/private/rules/blazor:devserver",
         "//dotnet/private/rules/common:embed_sources",
+        "//dotnet/private/rules/common:resx",
+        "//dotnet/private/rules/content_files",
         "//dotnet/private/rules/csharp:binary",
         "//dotnet/private/rules/csharp:library",
+        "//dotnet/private/rules/csharp:mstest_test",
         "//dotnet/private/rules/csharp:nunit_test",
         "//dotnet/private/rules/csharp:test",
+        "//dotnet/private/rules/csharp:xunit_test",
         "//dotnet/private/rules/fsharp:binary",
         "//dotnet/private/rules/fsharp:library",
         "//dotnet/private/rules/fsharp:nunit_test",
@@ -67,9 +58,7 @@ bzl_library(
     visibility = ["//visibility:public"],
     deps = [
         "//dotnet/private:toolchains_repo",
-        "//dotnet/private/sdk:versions",
-        "@bazel_tools//tools/build_defs/repo:http.bzl",
-        "@bazel_tools//tools/build_defs/repo:utils.bzl",
+        "//dotnet/private/sdk:implicit_usings",
     ],
 )
 
@@ -80,7 +69,9 @@ bzl_library(
     deps = [
         ":repositories",
         "//dotnet/private:toolchains_repo",
+        "//dotnet/private/sdk:global_json",
         "//dotnet/private/sdk:pack_repos",
+        "//dotnet/private/sdk:releases",
         "@bazel_skylib//lib:collections",
     ],
 )
@@ -92,10 +83,18 @@ bzl_library(
     deps = ["//dotnet/private/paket:extension"],
 )
 
+bzl_library(
+    name = "nuget",
+    srcs = ["nuget.bzl"],
+    visibility = ["//visibility:public"],
+    deps = ["//dotnet/private/nuget_resolve:extension"],
+)
+
 exports_files(["defs.bzl"])
 
 bzl_library(
     name = "toolchain",
-    srcs = ["toolchain.bzl"],
+    srcs = ["//dotnet/toolchain:toolchain.bzl"],
     visibility = ["//visibility:public"],
+    deps = ["//dotnet/private/transitions:icu_transition"],
 )

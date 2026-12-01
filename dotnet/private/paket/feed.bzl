@@ -27,9 +27,6 @@ load(
 # rather than misread.
 _FACT_VERSION = "v1"
 
-# Registration resources in order of preference. Only the SemVer 2.0.0
-# flavours list packages whose versions carry build metadata or dotted
-# pre-release identifiers, which rules out the older resources for some feeds.
 # The algorithms Bazel can verify a download against. NuGet publishes the hash
 # in standard base 64, which is the encoding subresource integrity wants, so
 # the algorithm name is all that has to be translated. nuget.org has always
@@ -40,6 +37,9 @@ _HASH_ALGORITHMS = {
     "SHA512": "sha512",
 }
 
+# Registration resources in order of preference. Only the SemVer 2.0.0
+# flavours list packages whose versions carry build metadata or dotted
+# pre-release identifiers, which rules out the older resources for some feeds.
 _REGISTRATION_RESOURCES = [
     "RegistrationsBaseUrl/3.6.0",
     "RegistrationsBaseUrl/Versioned",
@@ -223,7 +223,7 @@ def _served_versions(module_ctx, resources, ids, netrc_entries):
         if type(index.get("versions")) == "list"
     }
 
-def resolve_integrity(module_ctx, source, packages, netrc_entries, indexes):
+def _resolve_on_feed(module_ctx, source, packages, netrc_entries, indexes):
     """Looks up the subresource integrity of each package on a feed.
 
     Args:
@@ -286,24 +286,25 @@ def resolve_integrity(module_ctx, source, packages, netrc_entries, indexes):
 
     return integrity
 
-def package_versions(module_ctx, source, id, netrc_entries, indexes):
-    """Returns the versions of a package a feed publishes.
+def package_versions(module_ctx, source, ids, netrc_entries, indexes):
+    """Returns the versions of packages a feed publishes.
 
     Args:
       module_ctx: The module extension context.
       source: The feed to query. Must be a V3 service index.
-      id: The package id.
+      ids: The package ids, looked up concurrently.
       netrc_entries: Parsed netrc entries, from `read_netrc_entries`.
       indexes: A cache of service index lookups, which this call adds to.
 
     Returns:
-      A list of versions, or None if the feed did not answer.
+      A dict of lower case id to a list of versions, leaving out a package the
+      feed gave no list for, or None if the feed itself did not answer.
     """
     resources = _service_index(module_ctx, source, _auth(netrc_entries, [source]), indexes, required = False)
     if resources == None:
         return None
 
-    return _served_versions(module_ctx, resources, [id], netrc_entries).get(id.lower())
+    return _served_versions(module_ctx, resources, ids, netrc_entries)
 
 def resolve_integrity_cached(module_ctx, sources, packages, netrc_entries, resolved, indexes):
     """Fills `resolved` with each package's integrity, keyed for `facts`.
@@ -339,7 +340,7 @@ def resolve_integrity_cached(module_ctx, sources, packages, netrc_entries, resol
         if not pending:
             break
 
-        answers = resolve_integrity(module_ctx, source, pending.values(), netrc_entries, indexes)
+        answers = _resolve_on_feed(module_ctx, source, pending.values(), netrc_entries, indexes)
 
         for key in pending:
             if key not in answers:

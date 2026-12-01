@@ -2,20 +2,15 @@ load("@bazel_lib//lib:transitions.bzl", "platform_transition_binary")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//dotnet:defs.bzl", "publish_binary")
+load(":tests.bzl", "native_aot_test_suite")
 
-# The native link needs a C/C++ toolchain for the target platform, and Windows
-# goes through MSVC rather than the Unix driver these rules support.
-_NOT_WINDOWS = select({
-    "@platforms//os:windows": ["@platforms//:incompatible"],
-    "//conditions:default": [],
-})
+native_aot_test_suite(name = "native_aot_tests")
 
 publish_binary(
     name = "native_aot",
     binary = "//dotnet/private/tests/publish/app_to_publish",
     native_aot = True,
     self_contained = True,
-    target_compatible_with = _NOT_WINDOWS,
     target_framework = "net10.0",
 )
 
@@ -32,8 +27,9 @@ pkg_tar(
         "//dotnet/private:linux-x64": "native_aot/aot/linux-x64",
         "//dotnet/private:osx-arm64": "native_aot/aot/osx-arm64",
         "//dotnet/private:osx-x64": "native_aot/aot/osx-x64",
+        "//dotnet/private:windows-arm64": "native_aot/aot/win-arm64",
+        "//dotnet/private:windows-x64": "native_aot/aot/win-x64",
     }),
-    target_compatible_with = _NOT_WINDOWS,
 )
 
 sh_test(
@@ -41,7 +37,6 @@ sh_test(
     size = "small",
     srcs = ["test.sh"],
     data = [":tar"],
-    target_compatible_with = _NOT_WINDOWS,
 )
 
 # Cross-compiling proves the two halves are configured independently: ilc runs
@@ -76,6 +71,55 @@ sh_test(
         ":transitioned_linux_x86_64",
         "@bazel_tools//tools/bash/runfiles",
     ],
-    # `file` and `readlink -f`, which the test script uses, need a POSIX host.
-    target_compatible_with = _NOT_WINDOWS,
+    # Cross-linking to Linux needs the hermetic LLVM toolchain, and `file` and
+    # `readlink -f`, which the test script uses, need a POSIX host.
+    target_compatible_with = select({
+        "@platforms//os:windows": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
+)
+
+# An ASP.NET Core minimal API, in the shape of the `webapiaot` template. ilc
+# compiles Microsoft.AspNetCore.App in from its runtime pack, beside the
+# NativeAOT pack's own Microsoft.NETCore.App. The executable serves, and calls,
+# its own endpoints.
+publish_binary(
+    name = "web_publish",
+    binary = "//dotnet/private/tests/publish/native_aot/web",
+    native_aot = True,
+    self_contained = True,
+    # ld64.lld cannot link this app for macOS x64. Once __eh_frame outgrows the
+    # signed 20-bit addends ld-prime can store inline, ilc puts local anchor
+    # symbols in the middle of FDEs (dotnet/runtime#124721), which lld rejects
+    # as "symbol lreloc_anchor0 at misaligned offset" before crashing. Apple's
+    # ld, which the SDK uses, links the same object. On arm64 the unwind info
+    # goes through compact unwind instead, so __eh_frame stays small.
+    target_compatible_with = select({
+        "//dotnet/private:osx-x64": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
+    target_framework = "net10.0",
+)
+
+pkg_tar(
+    name = "web_tar",
+    srcs = [":web_publish"],
+    include_runfiles = True,
+    mode = "0755",
+    package_dir = "/",
+    strip_prefix = select({
+        "//dotnet/private:linux-arm64": "web_publish/aot/linux-arm64",
+        "//dotnet/private:linux-x64": "web_publish/aot/linux-x64",
+        "//dotnet/private:osx-arm64": "web_publish/aot/osx-arm64",
+        "//dotnet/private:osx-x64": "web_publish/aot/osx-x64",
+        "//dotnet/private:windows-arm64": "web_publish/aot/win-arm64",
+        "//dotnet/private:windows-x64": "web_publish/aot/win-x64",
+    }),
+)
+
+sh_test(
+    name = "web_test",
+    size = "small",
+    srcs = ["web_test.sh"],
+    data = [":web_tar"],
 )

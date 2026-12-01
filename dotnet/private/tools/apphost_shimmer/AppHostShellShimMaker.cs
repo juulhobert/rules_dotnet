@@ -5,7 +5,6 @@
 
 using System;
 using System.IO;
-using System.Runtime.InteropServices;
 using Microsoft.NET.HostModel.AppHost;
 
 namespace ApphostShimmer
@@ -19,18 +18,16 @@ namespace ApphostShimmer
             _apphost = apphost;
         }
 
-        public void CreateApphostShellShim(string entryPoint, string shimPath, string targetRid)
+        // `appBinaryFilePath` is the assembly the host starts, relative to the
+        // host. Both the apphost and singlefilehost are stamped this way.
+        public void CreateApphostShellShim(string appBinaryFilePath, string shimPath, string targetRid, bool windowsGraphicalUserInterface = false)
         {
-            var appHostDestinationFilePath = Path.GetFullPath(shimPath);
-            string entryPointFullPath = Path.GetFullPath(entryPoint);
-            var appBinaryFilePath = Path.GetRelativePath(Path.GetDirectoryName(appHostDestinationFilePath), entryPointFullPath);
-
-            // by passing null to assemblyToCopyResorcesFrom, it will skip copying resources,
-            // which is only supported on Windows
+            // Without `assemblyToCopyResourcesFrom` no Win32 resources are copied,
+            // which only works on a Windows host.
             HostWriter.CreateAppHost(appHostSourceFilePath: Path.GetFullPath(_apphost),
-              appHostDestinationFilePath: appHostDestinationFilePath,
+              appHostDestinationFilePath: Path.GetFullPath(shimPath),
               appBinaryFilePath: appBinaryFilePath,
-              windowsGraphicalUserInterface: false,
+              windowsGraphicalUserInterface: targetRid.StartsWith("win", StringComparison.Ordinal) && windowsGraphicalUserInterface,
               enableMacOSCodeSign: OperatingSystem.IsMacOS() && targetRid.StartsWith("osx"));
         }
     }

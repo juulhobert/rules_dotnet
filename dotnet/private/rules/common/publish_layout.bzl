@@ -5,21 +5,19 @@ Shared by `publish_binary`, which copies the layout into a directory, and
 package.
 """
 
-load("//dotnet/private:common.bzl", "runtime_target_path")
+load("//dotnet/private:common.bzl", "collect_transitive_content_files", "get_portable_assets", "runtime_target_path", "select_runtime_variants")
 
-def publish_layout(runtime_identifier, binary_info, assembly_files, runtime_pack_files, is_self_contained):
+def publish_layout(binary_info, assembly_files, runtime_pack_files):
     """Every published file paired with the path it takes inside the publish directory.
 
     The directory is flat apart from resource assemblies, the servable `wwwroot`
-    tree and, unless the publish is self-contained, native libraries.
+    tree and the assets the deps.json lists in `runtimeTargets`.
 
     Args:
-      runtime_identifier: The RID the binary is published for.
       binary_info: The `DotnetBinaryInfo` of the binary.
       assembly_files: The struct `collect_assembly_files` returns.
       runtime_pack_files: The runtime pack's files, as structs of `libs`, `native`
         and `data`; empty unless the publish is self-contained.
-      is_self_contained: Whether the runtime is published alongside the binary.
 
     Returns:
       A list of `(path, File)` pairs, the path relative to the publish directory.
@@ -29,53 +27,71 @@ def publish_layout(runtime_identifier, binary_info, assembly_files, runtime_pack
     for file in assembly_files.libs + assembly_files.appsetting_files:
         layout.append((file.basename, file))
 
+    # `app_config`, as `<assembly>.dll.config`.
+    if binary_info.app_config:
+        layout.append((binary_info.app_config.basename, binary_info.app_config))
+
+    # Content files keep their path relative to the assembly.
+    for entry in assembly_files.content_files:
+        layout.append((entry.dest, entry.file))
+
     # Resource assemblies go in a folder named after their locale, so that a
     # German one lands at `de/MyAssembly.resources.dll`.
     for file in assembly_files.resource_assemblies:
         layout.append(("{}/{}".format(file.dirname.split("/")[-1], file.basename), file))
 
+    # The deps.json lists these as `native` assets, which the host looks for
+    # beside the main assembly.
     for file in assembly_files.native:
-        if is_self_contained:
-            # A self-contained publish carries native libraries next to the main DLL.
-            layout.append((file.basename, file))
-        else:
-            # Everything else goes under runtimes/{rid}/native/. A native
-            # library from a NuGet package carries its RID in its path; one we
-            # built ourselves does not, but is by definition built for our RID.
-            # Files inside a NuGet package are modelled as source files, which
-            # is what tells the two apart.
-            rid = file.dirname.split("/")[-2] if file.is_source else runtime_identifier
-            layout.append(("runtimes/{}/native/{}".format(rid, file.basename), file))
+        layout.append((file.basename, file))
 
-    # A self-contained publish carries the runtime pack at the root of the
-    # publish folder.
+    # A package's runtime-specific assets keep their path in the package, where
+    # `runtimeTargets` says they are.
+    layout.extend(assembly_files.runtime_targets)
+
     for pack in runtime_pack_files:
         for file in pack.libs + pack.native + pack.data:
             layout.append((file.basename, file))
 
-    # The servable tree, and the manifest describing it, keep the shape the
-    # binary already gave them: `wwwroot/...` with the endpoint manifest beside
-    # the assembly, which is what a published ASP.NET Core application expects.
+    # Static web assets keep the shape the binary gave them: `wwwroot/...`, with
+    # the endpoint manifest beside the assembly.
     for entry in binary_info.static_web_files:
         layout.append((entry.publish_path, entry.file))
 
     return layout
 
-def reject_conflicting_paths(layout, label, what = "published"):
+def reject_conflicting_paths(layout, label, what = "published", content_files = []):
     """Fails when two files the build produces would take the same path.
 
-    Only files the build produces, because only their name can be changed. A
-    file out of a NuGet package keeps the behaviour of the compile actions: a
-    duplicate assembly identity is resolved by order rather than rejected.
+    Only built files can be renamed. Package files that collide are resolved by
+    order, as the compile actions resolve a duplicate assembly identity. A
+    content file's path was chosen, though, so any other file there, from a
+    package or not, is a mistake: one of the two would silently replace the
+    other, even an assembly a ReadyToRun image was compiled from.
 
     Args:
       layout: A list of `(path, File)` pairs.
       label: The label of the target being laid out, for the message.
       what: The verb for the message: the files are both "published" or "packed".
+      content_files: The content files in `layout`, as `struct(file, dest, src)`.
     """
+    content = {entry.dest: entry for entry in content_files}
     built = {}
 
     for (path, file) in layout:
+        entry = content.get(path)
+        if entry and entry.file.path != file.path:
+            fail(("{}: the content file {} of {} would be {} as \"{}\", but so would {}.\n\n" +
+                  "Only one file can take a path. Give the content file another " +
+                  "destination, for example with `dotnet_content_files`.").format(
+                label,
+                entry.src.short_path,
+                entry.file.owner,
+                what,
+                path,
+                file.short_path,
+            ))
+
         if file.is_source:
             continue
 
@@ -87,24 +103,53 @@ def reject_conflicting_paths(layout, label, what = "published"):
                   "Set `out` on one of them to give its assembly a different " +
                   "file name.").format(label, previous.owner, file.owner, what, path))
 
-def collect_assembly_files(assembly_info, transitive_runtime_deps, deps_json_struct):
+def publish_content_files(label, assembly_info, transitive_runtime_deps):
+    """The content files a publish ships: the binary's own and its dependencies'.
+
+    Args:
+      label: The `Label` of the publishing target, for error messages.
+      assembly_info: The binary's `DotnetAssemblyRuntimeInfo`.
+      transitive_runtime_deps: The `DotnetAssemblyRuntimeInfo`s of its transitive dependencies.
+
+    Returns:
+      A list of `struct(file, dest, src)`.
+    """
+    return list(assembly_info.content_files) + collect_transitive_content_files(
+        label,
+        assembly_info,
+        transitive_runtime_deps,
+        reserved = [f.basename for f in assembly_info.libs + assembly_info.appsetting_files.to_list()],
+    )
+
+def collect_assembly_files(label, assembly_info, transitive_runtime_deps, deps_json_struct, portable = False):
     """The files a publish copies, gathered from the target and its deps.
 
     Args:
+      label: The `Label` of the publishing target, for error messages.
       assembly_info: The `DotnetAssemblyRuntimeInfo` of the binary.
       transitive_runtime_deps: The `DotnetAssemblyRuntimeInfo`s of its transitive dependencies.
       deps_json_struct: The generated `deps.json`, which says which of a
         dependency's files the runtime will load.
+      portable: Whether the deps.json was generated `portable`.
 
     Returns:
-      A struct of `libs`, `resource_assemblies`, `native`, `data` and
-      `appsetting_files` lists.
+      A struct of `libs`, `resource_assemblies`, `native`, `data`,
+      `appsetting_files` and `content_files` lists, and `runtime_targets`, the
+      `(path, File)` pairs of the assets the deps.json lists in
+      `runtimeTargets`. `native` holds the native libraries it lists as
+      `native` assets, which go beside the main assembly.
     """
     libs = list(assembly_info.libs)
     resource_assemblies = list(assembly_info.resource_assemblies)
+
+    # The binary's own native libraries are `native` assets in every deps.json.
     native_files = list(assembly_info.native)
+    runtime_target_files = []
     data = list(assembly_info.data)
     targets = deps_json_struct["targets"].values()[0]
+
+    # The configuration of each library that the deps.json lists, and no other.
+    transitive_runtime_deps = select_runtime_variants(transitive_runtime_deps)
 
     for dep in transitive_runtime_deps:
         # A file missing from the deps.json is not published: the runtime pack
@@ -115,14 +160,25 @@ def collect_assembly_files(assembly_info, transitive_runtime_deps, deps_json_str
             dep_native = target.get("native", {})
             runtime_targets = target.get("runtimeTargets", {})
             runtime = target.get("runtime", {})
+            portable_assets = get_portable_assets(dep, portable)
 
-            # `native` is keyed by basename, `runtimeTargets` by the path the
-            # asset takes inside the publish.
-            for file in dep.native:
-                if file.basename in dep_native or runtime_targets.get(runtime_target_path(file), {}).get("assetType") == "native":
-                    native_files.append(file)
+            if portable_assets:
+                for asset in portable_assets.runtime_targets:
+                    if asset.path in runtime_targets:
+                        runtime_target_files.append((asset.path, asset.file))
+            else:
+                # `native` is keyed by basename, `runtimeTargets` by the path the
+                # asset takes inside the publish. Each file goes where the
+                # deps.json tells the host to look for it.
+                for file in dep.native:
+                    if file.basename in dep_native:
+                        native_files.append(file)
+                    elif runtime_targets:
+                        path = runtime_target_path(file)
+                        if runtime_targets.get(path, {}).get("assetType") == "native":
+                            runtime_target_files.append((path, file))
 
-            for file in dep.libs:
+            for file in (portable_assets.libs if portable_assets else dep.libs):
                 if file.basename in runtime:
                     libs.append(file)
 
@@ -133,6 +189,8 @@ def collect_assembly_files(assembly_info, transitive_runtime_deps, deps_json_str
         libs = libs,
         resource_assemblies = resource_assemblies,
         native = native_files,
+        runtime_targets = runtime_target_files,
         data = data,
         appsetting_files = assembly_info.appsetting_files.to_list(),
+        content_files = publish_content_files(label, assembly_info, transitive_runtime_deps),
     )

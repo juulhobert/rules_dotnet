@@ -13,14 +13,20 @@ load(
     "get_csharp_compiler_worker",
     "get_toolchain",
     "is_debug",
+    "resolve_enable_net_analyzers",
+    "resolve_enforce_code_style_in_build",
     "targets_windows",
 )
 load("//dotnet/private/rules/common:attrs.bzl", "CSHARP_BINARY_COMMON_ATTRS")
-load("//dotnet/private/rules/common:binary.bzl", "build_binary")
+load("//dotnet/private/rules/common:binary.bzl", "BINARY_OUTPUT_GROUPS_DOC", "build_binary")
+load("//dotnet/private/rules/common:resx.bzl", "split_resources")
+load("//dotnet/private/rules/content_files:content_files.bzl", "resolve_content_file_mappings")
 load("//dotnet/private/rules/csharp/actions:csharp_assembly.bzl", "AssemblyAction")
+load("//dotnet/private/sdk:packs.bzl", "resolve_framework_references")
 load("//dotnet/private/transitions:tfm_transition.bzl", "tfm_transition")
 
 def _compile_action(ctx, tfm, toolchain):
+    resources = split_resources(ctx)
     return AssemblyAction(
         ctx.actions,
         get_compiler_wrapper(ctx),
@@ -36,16 +42,19 @@ def _compile_action(ctx, tfm, toolchain):
         internals_visible_to = ctx.attr.internals_visible_to,
         keyfile = ctx.file.keyfile,
         langversion = ctx.attr.langversion if ctx.attr.langversion != "" else default_csharp_lang_version(tfm, toolchain.dotnetinfo.csharp_default_version),
-        resources = ctx.files.resources,
+        resources = resources.files,
+        resx = resources.resx,
         srcs = ctx.files.srcs,
         data = ctx.files.data,
         appsetting_files = ctx.files.appsetting_files,
+        content_file_mappings = resolve_content_file_mappings(ctx.attr.content_files, ctx.label),
         compile_data = ctx.files.compile_data,
         out = ctx.attr.out,
         target = "exe",
         target_name = ctx.attr.name,
         target_framework = tfm,
         version = ctx.attr.version,
+        user_secrets_id = ctx.attr.user_secrets_id,
         toolchain = toolchain,
         strict_deps = toolchain.strict_deps[BuildSettingInfo].value,
         generate_documentation_file = ctx.attr.generate_documentation_file,
@@ -57,16 +66,28 @@ def _compile_action(ctx, tfm, toolchain):
         warning_level = ctx.attr.warning_level,
         nowarn = ctx.attr.nowarn,
         project_sdk = ctx.attr.project_sdk,
+        frameworks = resolve_framework_references(ctx.attr.project_sdk, getattr(ctx.attr, "framework_references", [])),
         root_namespace = ctx.attr.root_namespace,
         scoped_css_tool = ctx.attr._scoped_css_tool,
+        xaml_tool = ctx.attr._xaml_tool,
+        wpf_resources = ctx.files.wpf_resources,
         allow_unsafe_blocks = ctx.attr.allow_unsafe_blocks,
         nullable = ctx.attr.nullable,
+        implicit_usings = ctx.attr.implicit_usings,
+        global_usings = ctx.attr.global_usings,
+        excluded_global_usings = ctx.attr.excluded_global_usings,
         run_analyzers = ctx.attr.run_analyzers,
+        enable_net_analyzers = resolve_enable_net_analyzers(ctx),
+        enforce_code_style_in_build = resolve_enforce_code_style_in_build(ctx),
+        analysis_mode = ctx.attr.analysis_mode,
         is_analyzer = False,
         is_language_specific_analyzer = False,
         analyzer_configs = ctx.files.analyzer_configs,
         compiler_options = ctx.attr.compiler_options,
         interceptors_namespaces = ctx.attr.interceptors_namespaces,
+        excluded_analyzers = ctx.attr.excluded_analyzers,
+        enable_request_delegate_generator = ctx.attr.enable_request_delegate_generator,
+        enable_configuration_binding_generator = ctx.attr.enable_configuration_binding_generator,
         is_windows = targets_windows(ctx),
     )
 
@@ -75,11 +96,11 @@ def _csharp_test_impl(ctx):
 
 csharp_test = rule(
     _csharp_test_impl,
-    doc = """Compiles a C# executable and runs it as a test""",
+    doc = """Compiles a C# executable and runs it as a test.""" + BINARY_OUTPUT_GROUPS_DOC,
     attrs = CSHARP_BINARY_COMMON_ATTRS,
     test = True,
     toolchains = [
-        "//dotnet:toolchain_type",
+        "//dotnet/toolchain:toolchain_type",
     ],
     cfg = tfm_transition,
 )

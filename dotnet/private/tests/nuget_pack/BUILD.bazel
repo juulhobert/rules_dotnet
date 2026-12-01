@@ -17,7 +17,11 @@ write_source_files(
     name = "update_expected",
     additional_update_targets = [
         "//dotnet/private/tests/nuget_pack/analyzer:analyzer_pack_test.update",
+        # One of the three tests sharing `expected/generated.nuspec` is enough.
+        "//dotnet/private/tests/nuget_pack/analyzer:generated_reference_test.update",
+        "//dotnet/private/tests/nuget_pack/analyzer:generated_with_generator_test.update",
         "//dotnet/private/tests/nuget_pack/analyzer:generator_pack_test.update",
+        "//dotnet/private/tests/nuget_pack/analyzer:humanizing_generator_pack_test.update",
         "//dotnet/private/tests/nuget_pack/fsharp:fs_pack_test.update",
         "//dotnet/private/tests/nuget_pack/library:deeper_pack_test.update",
         "//dotnet/private/tests/nuget_pack/library:mapped_pack_test.update",
@@ -27,6 +31,7 @@ write_source_files(
         "//dotnet/private/tests/nuget_pack/razor:panel_pack_test.update",
         "//dotnet/private/tests/nuget_pack/rid:rid_pack_test.update",
         "//dotnet/private/tests/nuget_pack/tool:fs_tool_pack_test.update",
+        "//dotnet/private/tests/nuget_pack/tool:rocks_tool_pack_test.update",
         "//dotnet/private/tests/nuget_pack/tool:tool_pack_test.update",
     ],
 )

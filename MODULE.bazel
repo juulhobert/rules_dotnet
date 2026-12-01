@@ -8,9 +8,28 @@ module(
 )
 
 dotnet = use_extension("@rules_dotnet//dotnet:extensions.bzl", "dotnet")
-dotnet.toolchain(dotnet_version = "10.0.401")
-dotnet.bootstrap_toolchain(dotnet_version = "10.0.401")
-use_repo(dotnet, "dotnet.apphost_packs", "dotnet.crossgen2_packs", "dotnet.ilcompiler_packs", "dotnet.nativeaot_packs", "dotnet.runtime_packs", "dotnet.targeting_packs", "dotnet.wasm_packs", "dotnet_bootstrap_toolchains", "dotnet_toolchains")
+dotnet.toolchain(dotnet_version = "11.0.100")
+dotnet.bootstrap_toolchain(dotnet_version = "11.0.100")
+use_repo(
+    dotnet,
+    "dotnet.apphost_packs",
+    "dotnet.crossgen2_packs",
+    "dotnet.ilcompiler_packs",
+    "dotnet.nativeaot_packs",
+    "dotnet.runtime_packs",
+    "dotnet.targeting_packs",
+    "dotnet.wasm_packs",
+    "dotnet_bootstrap_toolchains",
+    # The per-platform bootstrap SDKs the nuget.resolve tool build labels.
+    # Lazy: only fetched when a resolve actually builds the tool.
+    "dotnet_sdk.11.0.100_aarch64-apple-darwin",
+    "dotnet_sdk.11.0.100_arm64-pc-windows-msvc",
+    "dotnet_sdk.11.0.100_arm64-unknown-linux-gnu",
+    "dotnet_sdk.11.0.100_x86_64-apple-darwin",
+    "dotnet_sdk.11.0.100_x86_64-pc-windows-msvc",
+    "dotnet_sdk.11.0.100_x86_64-unknown-linux-gnu",
+    "dotnet_toolchains",
+)
 
 register_toolchains(
     "@dotnet_toolchains//:all",
@@ -22,17 +41,21 @@ paket.parse(
     dependencies = "//:paket.dependencies",
     groups = [
         "paket_cli",
-        "sdk_gen_dependencies",
         "rules_dotnet_nuget_packages",
     ],
     lock = "//:paket.lock",
 )
-use_repo(paket, "paket.paket_cli", "paket.rules_dotnet_nuget_packages", "paket.sdk_gen_dependencies")
+use_repo(paket, "paket.paket_cli", "paket.rules_dotnet_nuget_packages")
 
-bazel_dep(name = "bazel_skylib", version = "1.7.1")
+bazel_dep(name = "bazel_skylib", version = "1.8.1")
 bazel_dep(name = "platforms", version = "1.0.0")
 bazel_dep(name = "bazel_lib", version = "3.0.0")
 bazel_dep(name = "rules_shell", version = "0.5.0")
+bazel_dep(name = "gazelle", version = "0.51.3", repo_name = "bazel_gazelle")
+bazel_dep(name = "rules_go", version = "0.59.0")
+
+go_sdk = use_extension("@rules_go//go:extensions.bzl", "go_sdk")
+go_sdk.download(version = "1.24.12")
 
 # `publish_binary` links a NativeAOT publish with the cc toolchain APIs.
 bazel_dep(name = "rules_cc", version = "0.2.19")
@@ -53,7 +76,6 @@ icu_sources(name = "rules_dotnet_icu_sources")
 
 # Dev dependencies
 bazel_dep(name = "rules_pkg", version = "1.1.0", dev_dependency = True)
-bazel_dep(name = "gazelle", version = "0.51.3", dev_dependency = True, repo_name = "bazel_gazelle")
 bazel_dep(name = "bazel_skylib_gazelle_plugin", version = "1.9.0", dev_dependency = True)
 bazel_dep(name = "rules_testing", version = "0.8.0", dev_dependency = True)
 bazel_dep(name = "bazel_ci_rules", version = "1.0.0", dev_dependency = True)
@@ -61,7 +83,7 @@ bazel_dep(name = "bazel_ci_rules", version = "1.0.0", dev_dependency = True)
 # Builds container layers from a publish in the tests.
 bazel_dep(name = "rules_img", version = "0.3.22", dev_dependency = True)
 
-# The LLVM toolchains are registered selctively in .bazelrc
+# The LLVM toolchains are registered selectively in .bazelrc
 bazel_dep(name = "llvm", version = "0.8.19", dev_dependency = True)
 
 osx_sysroot = use_extension("@llvm//extensions:osx.bzl", "osx", dev_dependency = True)
@@ -90,6 +112,7 @@ dev_paket.parse(
         "rules_dotnet_dev_nuget_packages",
         "rules_dotnet_nuget_resource_assemblies_tests",
         "rules_dotnet_framework_override_not_provided_tests",
+        "rules_dotnet_nuget_pack_tests",
         "rules_dotnet_nuget_tool_tests",
         "rules_dotnet_static_web_assets_tests",
     ],
@@ -99,6 +122,7 @@ use_repo(
     dev_paket,
     "paket.rules_dotnet_dev_nuget_packages",
     "paket.rules_dotnet_framework_override_not_provided_tests",
+    "paket.rules_dotnet_nuget_pack_tests",
     "paket.rules_dotnet_nuget_resource_assemblies_tests",
     "paket.rules_dotnet_nuget_tool_tests",
     "paket.rules_dotnet_static_web_assets_tests",

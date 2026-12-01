@@ -1,10 +1,22 @@
 load("@bazel_lib//:bzl_library.bzl", "bzl_library")
-load("//dotnet/private/sdk:packs.bzl", "WASM_RID", "wasm_pack_tfms")
+load(
+    "//dotnet/private/sdk:packs.bzl",
+    "CROSSGEN2_PACK_LOOKUP_TABLE",
+    "ILCOMPILER_PACK_LOOKUP_TABLE",
+    "NEWEST_BAND",
+    "WASM_PACK_REPO",
+    "WASM_RID",
+    "wasm_pack_tfms",
+    "wasm_tool_pack_names",
+)
+load("//dotnet/private/sdk:tool_pack.bzl", "host_tool_pack")
 
 exports_files(
     [
         "launcher.sh.tpl",
         "launcher.bat.tpl",
+        "launcher_netfx.sh.tpl",
+        "launcher_netfx.bat.tpl",
         "tool_launcher.sh.tpl",
         "tool_launcher.bat.tpl",
         "devserver.sh.tpl",
@@ -22,6 +34,7 @@ bzl_library(
     srcs = ["common.bzl"],
     visibility = ["//dotnet:__subpackages__"],
     deps = [
+        ":nuget_version",
         ":providers",
         ":semver",
         "//dotnet/private/sdk:frameworks",
@@ -112,6 +125,93 @@ config_setting(
 )
 
 bzl_library(
+    name = "portable_rids",
+    srcs = ["portable_rids.bzl"],
+    visibility = ["//dotnet:__subpackages__"],
+    deps = ["//dotnet/private/sdk:rids"],
+)
+
+bzl_library(
+    name = "msbuild_condition",
+    srcs = ["msbuild_condition.bzl"],
+    visibility = ["//dotnet:__subpackages__"],
+)
+
+# Stands in for a tool attribute on the rules that build rules_dotnet's own
+# tools, which cannot point at those tools without depending on themselves.
+filegroup(
+    name = "no_tool",
+    visibility = ["//dotnet:__subpackages__"],
+)
+
+# What a framework's band leaves out of the packs below.
+filegroup(
+    name = "no_pack",
+    visibility = ["//dotnet:__subpackages__"],
+)
+
+# The runtime pack a Blazor WebAssembly application runs on, and the packs that
+# publish it, for the framework being published. Behind aliases because a rule
+# attribute default cannot itself be a select, and generated from the band table
+# so that a new framework needs no edit here.
+#
+# Manual, like everything below that picks a band by framework: they only
+# resolve in a configuration the framework was set for, rather than in the
+# default one, whose framework is the newest declared.
+[
+    alias(
+        name = name,
+        actual = select(
+            {
+                "//dotnet:tfm_" + tfm: (
+                    "@{}//{}:{}".format(WASM_PACK_REPO, tfm, target) if target == WASM_RID or target in wasm_tool_pack_names(tfm) else ":no_pack"
+                )
+                for tfm in wasm_pack_tfms()
+            },
+            no_match_error = "Blazor WebAssembly needs {} or newer".format(wasm_pack_tfms()[0]),
+        ),
+        tags = ["manual"],
+        visibility = ["//dotnet:__subpackages__"],
+    )
+    for (name, target) in {
+        "wasm_pack": WASM_RID,
+        "wasm_sdk": "wasm_sdk",
+        "internal_assets": "internal_assets",
+    }.items()
+]
+
+# The tools that run on the SDK's runtime, whatever the framework, so from its
+# own band, as the SDK bundles them.
+[
+    alias(
+        name = name,
+        actual = "@{}//{}:{}".format(WASM_PACK_REPO, NEWEST_BAND, name),
+        visibility = ["//dotnet:__subpackages__"],
+    )
+    for name in [
+        "illink",
+        "devserver",
+    ]
+]
+
+# The crossgen2 pack of the target framework's band, for the machine the build
+# runs on.
+host_tool_pack(
+    name = "crossgen2_pack",
+    bands = CROSSGEN2_PACK_LOOKUP_TABLE,
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)
+
+# The ILCompiler pack, chosen the same way as crossgen2 above.
+host_tool_pack(
+    name = "ilcompiler_pack",
+    bands = ILCOMPILER_PACK_LOOKUP_TABLE,
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)
+
+bzl_library(
     name = "nuget_version",
     srcs = ["nuget_version.bzl"],
     visibility = ["//dotnet:__subpackages__"],
@@ -130,13 +230,6 @@ bzl_library(
 )
 
 bzl_library(
-    name = "portable_rids",
-    srcs = ["portable_rids.bzl"],
-    visibility = ["//dotnet:__subpackages__"],
-    deps = ["//dotnet/private/sdk:rids"],
-)
-
-bzl_library(
     name = "semver",
     srcs = ["semver.bzl"],
     visibility = ["//dotnet:__subpackages__"],
@@ -152,68 +245,4 @@ bzl_library(
     name = "xml",
     srcs = ["xml.bzl"],
     visibility = ["//dotnet:__subpackages__"],
-)
-
-# Stands in for a tool attribute on the rules that build rules_dotnet's own
-# tools, which cannot point at those tools without depending on themselves.
-filegroup(
-    name = "no_tool",
-    visibility = ["//dotnet:__subpackages__"],
-)
-
-# The runtime pack a Blazor WebAssembly application runs on, and the tools that
-# publish it, for the framework being published. Behind aliases because a rule
-# attribute default cannot itself be a select, and generated from the band table
-# so that a new framework needs no edit here.
-[
-    alias(
-        name = name,
-        actual = select(
-            {
-                "//dotnet:tfm_" + tfm: "@dotnet.wasm_packs//{}:{}".format(tfm, target)
-                for tfm in wasm_pack_tfms()
-            },
-            no_match_error = "Blazor WebAssembly needs one of " + ", ".join(sorted(wasm_pack_tfms())),
-        ),
-        visibility = ["//dotnet:__subpackages__"],
-    )
-    for (name, target) in {
-        "wasm_pack": WASM_RID,
-        "wasm_sdk": "wasm_sdk",
-        "illink": "illink",
-        "devserver": "devserver",
-        "internal_assets": "internal_assets",
-    }.items()
-]
-
-# The crossgen2 pack for the machine the build runs on. Behind an alias
-# because a rule attribute default cannot itself be a select; the rule depends
-# on this in the exec configuration, so the select resolves to the execution
-# platform rather than the target.
-alias(
-    name = "crossgen2_pack",
-    actual = select({
-        ":linux-arm64": "@dotnet.crossgen2_packs//tool:linux-arm64",
-        ":linux-x64": "@dotnet.crossgen2_packs//tool:linux-x64",
-        ":osx-arm64": "@dotnet.crossgen2_packs//tool:osx-arm64",
-        ":osx-x64": "@dotnet.crossgen2_packs//tool:osx-x64",
-        ":windows-arm64": "@dotnet.crossgen2_packs//tool:win-arm64",
-        ":windows-x64": "@dotnet.crossgen2_packs//tool:win-x64",
-    }),
-    visibility = ["//visibility:public"],
-)
-
-# The ILCompiler pack for the machine the build runs on, aliased for the same
-# reason as crossgen2 above.
-alias(
-    name = "ilcompiler_pack",
-    actual = select({
-        ":linux-arm64": "@dotnet.ilcompiler_packs//tool:linux-arm64",
-        ":linux-x64": "@dotnet.ilcompiler_packs//tool:linux-x64",
-        ":osx-arm64": "@dotnet.ilcompiler_packs//tool:osx-arm64",
-        ":osx-x64": "@dotnet.ilcompiler_packs//tool:osx-x64",
-        ":windows-arm64": "@dotnet.ilcompiler_packs//tool:win-arm64",
-        ":windows-x64": "@dotnet.ilcompiler_packs//tool:win-x64",
-    }),
-    visibility = ["//visibility:public"],
 )

@@ -21,19 +21,32 @@ Some targets are generated from sources.
 Currently this is just the `bzl_library` targets.
 Run `bazel run //:gazelle` to keep them up-to-date.
 
+## Updating .NET
+
+A newly released SDK needs no change here: `rules_dotnet` looks SDKs up in
+Microsoft's release metadata when a build first asks for one. Supporting a new
+.NET release is described in [dotnet/private/sdk](dotnet/private/sdk/README.md).
+
+## Updating Paket
+
+Paket is pinned by the `paket_cli` group in `paket.dependencies` and by every
+`dotnet-tools.json`, which must agree. The project files in this repository
+exist for IDE support only and restore through `.paket/Paket.Restore.targets`,
+which is format-versioned against Paket: an older Paket writes resolved lines
+with fewer fields than the targets read, so restore silently produces a
+`project.assets.json` with no libraries at all.
+
 ## Using this as a development dependency of other rules
 
-You'll commonly find that you develop in another WORKSPACE, such as
-some other ruleset that depends on rules_dotnet, or in a nested
-WORKSPACE in the integration_tests folder.
+You'll commonly find that you develop in another module, such as
+some other ruleset that depends on rules_dotnet, or in one of the
+`e2e` or `examples` workspaces.
 
-To always tell Bazel to use this directory rather than some release
-artifact or a version fetched from the internet, run this from this
-directory:
+To always tell Bazel to use this directory rather than a version fetched
+from the registry, run this from this directory:
 
 ```sh
-OVERRIDE="--override_repository=rules_dotnet=$(pwd)/rules_dotnet"
-echo "common $OVERRIDE" >> ~/.bazelrc
+echo "common --override_module=rules_dotnet=$(pwd)" >> ~/.bazelrc
 ```
 
 This means that any usage of `@rules_dotnet` on your system will point to this folder.
@@ -41,7 +54,7 @@ This means that any usage of `@rules_dotnet` on your system will point to this f
 ## Running tests
 
 To run and build all tests simply run `bazel test //...`
-To build and test all lexamples run `cd examples && bazel test //...`
+To build and test all examples run `cd examples && bazel test //...`
 
 ## Releasing
 

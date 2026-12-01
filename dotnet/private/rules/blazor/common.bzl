@@ -7,6 +7,8 @@ configuration goes - is the same, and lives here.
 """
 
 load("@bazel_skylib//lib:dicts.bzl", "dicts")
+load("//dotnet/private:common.bzl", "get_toolchain")
+load("//dotnet/private:nuget_version.bzl", "nuget_version")
 load(
     "//dotnet/private:providers.bzl",
     "BlazorWasmSiteInfo",
@@ -33,6 +35,9 @@ _PUBLISHED_NATIVE = [
 
 _BOOT_HOST = "dotnet.js"
 
+# What the page loads, and what starts the runtime.
+_STARTER = "_framework/blazor.webassembly.js"
+
 def _is_published_native(basename):
     return basename in _PUBLISHED_NATIVE or (
         basename.startswith("icudt") and basename.endswith(".dat")
@@ -41,9 +46,10 @@ def _is_published_native(basename):
 def _managed_assemblies(runtime_info, pack):
     """Every assembly the browser loads, keyed by file name.
 
-    The runtime pack carries a whole framework; the application and its
-    dependencies override any of it they replace, which is what a `deps.json`
-    would resolve at run time on any other platform.
+    As in MSBuild's conflict resolution, a dependency replaces a runtime pack
+    assembly only when it is newer, and the newest such dependency wins: the
+    framework's own assemblies may fail to load an older copy. A dependency
+    without a version never counts as newer.
 
     Args:
       runtime_info: The application's `DotnetAssemblyRuntimeInfo`.
@@ -54,18 +60,24 @@ def _managed_assemblies(runtime_info, pack):
     """
     assemblies = {}
 
-    for info in pack.assembly_runtime_infos:
-        for lib in info.libs:
-            assemblies[lib.basename] = lib
+    # The version of whatever holds each of the pack's assemblies: the pack, or
+    # the dependency that beat it.
+    versions = {}
 
+    for info in pack.assembly_runtime_infos:
         # The Mono pack keeps `System.Private.CoreLib.dll` among its native
         # files, but it is managed like any other.
-        for native in info.native:
-            if native.basename.endswith(".dll"):
-                assemblies[native.basename] = native
+        for lib in info.libs + [file for file in info.native if file.basename.endswith(".dll")]:
+            assemblies[lib.basename] = lib
+            versions[lib.basename] = info.version
 
     for dep in runtime_info.deps.to_list():
         for lib in dep.libs:
+            if lib.basename in versions:
+                if not nuget_version.is_newer(dep.version, versions[lib.basename]):
+                    continue
+                versions[lib.basename] = dep.version
+
             assemblies[lib.basename] = lib
 
     for lib in runtime_info.libs:
@@ -117,7 +129,7 @@ def only(files, basename, what, under = None):
         if file.basename != basename:
             continue
 
-        if under == None or [True for fragment in under if fragment in file.path]:
+        if under == None or any([fragment in file.path for fragment in under]):
             return file
 
     fail("the packs carry no %s%s, which %s needs" % (
@@ -131,46 +143,66 @@ def _tool_file(files, basename, tfm):
     # for the framework being published; older packs spell that `tools/net`.
     return only(files, basename, "a %s application" % tfm, ["/tools/%s/" % tfm, "/tools/net/"])
 
-def _application_assets(binary):
-    """The application's own servable files, with the route each takes.
+def _application_assets(ctx, binary, tfm):
+    """The application's and its dependencies' static web assets, plus the starter script.
+
+    From .NET 11 the `Microsoft.AspNetCore.Components.WebAssembly` package
+    serves the starter script as an ordinary asset; before that it comes from
+    the internal assets pack.
 
     Args:
+      ctx: The rule context.
       binary: The application target.
+      tfm: The target framework, for diagnostics.
 
     Returns:
       A struct of `routes` (source/route structs) and `files`.
     """
-    if StaticWebAssetsInfo not in binary:
-        return struct(routes = [], files = [])
+    assets = binary[StaticWebAssetsInfo].assets.to_list() if StaticWebAssetsInfo in binary else []
+    routes = {asset.serving_path: asset.file for asset in assets}
 
-    assets = binary[StaticWebAssetsInfo].assets.to_list()
+    if _STARTER not in routes:
+        starter = [file for file in ctx.files._internal_assets if file.basename == "blazor.webassembly.js"]
+        if not starter:
+            fail(
+                "%s serves no %s, which starts a %s application.\n" % (binary.label, _STARTER, tfm) +
+                "From .NET 11 it comes from the application's Microsoft.AspNetCore.Components.WebAssembly package, " +
+                "which the application has to depend on.",
+            )
+
+        routes[_STARTER] = starter[0]
+
     return struct(
         routes = [
-            struct(source = asset.file.path, route = asset.serving_path)
-            for asset in assets
+            struct(source = file.path, route = route)
+            for (route, file) in routes.items()
         ],
-        files = [asset.file for asset in assets],
+        files = routes.values(),
     )
 
-def _application_symbols(runtime_info):
-    """The symbols of the application's own assemblies.
+def _application_symbols(runtime_info, assemblies):
+    """The symbols of the application and of the dependencies whose assemblies are shipped.
 
-    A NuGet package hardly ever ships symbols, so this naturally yields
-    first-party code only.
+    A dependency that lost to the runtime pack's copy keeps its symbols out,
+    since they would match nothing the site serves.
 
     Args:
       runtime_info: The application's `DotnetAssemblyRuntimeInfo`.
+      assemblies: What `_managed_assemblies` chose, by file name.
 
     Returns:
       A list of `File`.
     """
     symbols = list(runtime_info.pdbs)
     for dep in runtime_info.deps.to_list():
-        symbols.extend(dep.pdbs)
+        for pdb in dep.pdbs:
+            shipped = assemblies.get(pdb.basename.removesuffix(".pdb") + ".dll")
+            if shipped and shipped in dep.libs:
+                symbols.append(pdb)
 
     return symbols
 
-def _assemble_action(ctx, binary, tfm, output, trimmed = None, trim_mode = "full", debug = False):
+def _assemble_action(ctx, binary, tfm, output, trimmed = None, trim_mode = "partial", debug = False):
     """Assembles the directory a Blazor WebAssembly application boots from.
 
     Args:
@@ -188,14 +220,18 @@ def _assemble_action(ctx, binary, tfm, output, trimmed = None, trim_mode = "full
     assemblies = _managed_assemblies(runtime_info, pack)
     runtime = _runtime_files(pack, tfm)
 
-    starter = only(ctx.files._internal_assets, "blazor.webassembly.js", "a %s application" % tfm)
     webcil = _tool_file(ctx.files._wasm_sdk, "Microsoft.NET.WebAssembly.Webcil.dll", tfm)
     tasks = _tool_file(ctx.files._wasm_sdk, "Microsoft.NET.Sdk.WebAssembly.Pack.Tasks.dll", tfm)
-    assets = _application_assets(binary)
+    assets = _application_assets(ctx, binary, tfm)
 
     illink = _tool_file(ctx.files._illink, "illink.dll", tfm) if trimmed else None
     illink_tasks = _tool_file(ctx.files._illink, "ILLink.Tasks.dll", tfm) if trimmed else None
-    symbols = _application_symbols(runtime_info) if debug else []
+
+    # The registered SDK moves `illink` to its own version, so it runs on that
+    # SDK's runtime, as under MSBuild, rather than on the one this tool runs on.
+    illink_host = get_toolchain(ctx).compiler_host if trimmed else None
+
+    symbols = _application_symbols(runtime_info, assemblies) if debug else []
 
     # Beside the directory it describes, so that the two rules that assemble an
     # application do not collide on a package-relative path.
@@ -207,6 +243,7 @@ def _assemble_action(ctx, binary, tfm, output, trimmed = None, trim_mode = "full
             symbols = [symbol.path for symbol in symbols],
             illink = illink.path if illink else "",
             illinkTasks = illink_tasks.path if illink_tasks else "",
+            illinkHost = illink_host.files_to_run.executable.path if illink_host else "",
             trimmedDirectory = trimmed.path if trimmed else "",
             trimMode = trim_mode,
             webcilConverter = webcil.path,
@@ -218,7 +255,6 @@ def _assemble_action(ctx, binary, tfm, output, trimmed = None, trim_mode = "full
             applicationEnvironment = ctx.attr.application_environment,
             invariantGlobalization = ctx.attr.invariant_globalization,
             native = [file.path for file in runtime.served],
-            starter = starter.path,
             dotnetJs = runtime.boot_host.path,
             assets = assets.routes,
         )),
@@ -229,10 +265,14 @@ def _assemble_action(ctx, binary, tfm, output, trimmed = None, trim_mode = "full
 
     transitive = [
         depset(assemblies.values()),
-        ctx.attr._wasm_sdk.files,
+        ctx.attr._wasm_sdk[0].files,
     ]
     if trimmed:
         transitive.append(ctx.attr._illink.files)
+        transitive.append(depset(
+            [illink_host.files_to_run.executable],
+            transitive = [illink_host.default_runfiles.files],
+        ))
 
     ctx.actions.run(
         mnemonic = "BlazorWasmAssemble",
@@ -240,30 +280,37 @@ def _assemble_action(ctx, binary, tfm, output, trimmed = None, trim_mode = "full
         executable = ctx.attr._blazor_wasm_tool.files_to_run,
         arguments = [args],
         inputs = depset(
-            direct = runtime.served + [runtime.boot_host, starter, request] + assets.files + symbols,
+            direct = runtime.served + [runtime.boot_host, request] + assets.files + symbols,
             transitive = transitive,
         ),
         outputs = [output] + ([trimmed] if trimmed else []),
     )
 
-# Both rules take these; the shared doc is also what `publish_binary` shows for
-# the same two settings.
-APPLICATION_ENVIRONMENT_DOC = "The environment name the application starts in."
+# Shared with `publish_binary`, which offers the same settings for `wasm = True`.
+APPLICATION_ENVIRONMENT_DOC = """The hosting environment a Blazor WebAssembly application starts in, as
+`IWebAssemblyHostEnvironment.Environment` reports it.
 
-INVARIANT_GLOBALIZATION_DOC = """Drop the globalization data.
+Defaults to `Development` for `bazel run` and to `Production` for a publish."""
 
-Culture-sensitive behaviour then falls back to the invariant culture, which
-saves the ICU payload at the cost of correct formatting and comparison."""
+INVARIANT_GLOBALIZATION_DOC = """Run a Blazor WebAssembly application without globalization data.
 
-TRIM_MODE_DOC = """How much of the application the trimmer removes.
+Culture-sensitive formatting, parsing and comparison then behave as in the
+invariant culture. The site no longer downloads the ICU data, at the cost of
+culture-correct behaviour."""
 
-`full` is what `dotnet publish` uses and what a production application wants.
-`copyused` keeps every member of every assembly that is used at all, which is
-worth trying if a trimmed application misbehaves."""
+TRIM_MODE_DOC = """How much of a published Blazor WebAssembly application is trimmed away.
+
+* `partial` (the default, as in `dotnet publish`): trims the framework and the
+  assemblies that declare themselves trimmable, and keeps every other assembly
+  whole.
+* `full`: trims every assembly. Smaller, but it can remove code that is only
+  reached through reflection, and no trim warnings are reported.
+* `copyused`: keeps every member of every assembly that is used at all. Worth
+  trying if a trimmed application misbehaves."""
 
 TRIM_MODES = ["full", "partial", "copyused", "copy"]
 
-def assemble_site(ctx, tfm, verb, trimmed = None, trim_mode = "full", debug = False, compress = True):
+def assemble_site(ctx, tfm, verb, trimmed = None, trim_mode = "partial", debug = False, compress = True):
     """Assembles an application and describes the directory it is served from.
 
     Args:
@@ -282,7 +329,7 @@ def assemble_site(ctx, tfm, verb, trimmed = None, trim_mode = "full", debug = Fa
         fail(
             "%s cannot %s for %r.\n" % (ctx.label, verb, tfm) +
             "Blazor WebAssembly needs a framework whose whole toolchain ships as packages, " +
-            "which is %s." % ", ".join(sorted(wasm_pack_tfms())),
+            "which is %s or newer." % wasm_pack_tfms()[0],
         )
 
     binary = ctx.attr.binary[0]
@@ -337,15 +384,18 @@ ASSEMBLE_ATTRS = dicts.add(STATIC_WEB_ASSETS_ATTRS, {
         default = "//dotnet/private:wasm_pack",
         cfg = wasm_pack_transition,
     ),
+    # Platform-independent files of the framework's band, which the browser
+    # transition picks.
     "_wasm_sdk": attr.label(
         default = "//dotnet/private:wasm_sdk",
         allow_files = True,
-        cfg = "exec",
+        cfg = wasm_pack_transition,
     ),
+    # Where the starter script comes from before .NET 11.
     "_internal_assets": attr.label(
         default = "//dotnet/private:internal_assets",
         allow_files = True,
-        cfg = "exec",
+        cfg = wasm_pack_transition,
     ),
     "_blazor_wasm_tool": attr.label(
         default = "//dotnet/private/tools/blazor_wasm",

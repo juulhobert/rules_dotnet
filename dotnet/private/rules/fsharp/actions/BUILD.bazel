@@ -8,7 +8,7 @@ bzl_library(
         "//dotnet/private:common",
         "//dotnet/private:nuget_version",
         "//dotnet/private:providers",
-        "//dotnet/private/icu:settings",
-        "@bazel_skylib//lib:dicts",
+        "//dotnet/private/rules/common:compiler_action",
+        "//dotnet/private/rules/common:resx",
     ],
 )

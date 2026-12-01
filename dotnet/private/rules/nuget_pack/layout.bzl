@@ -3,6 +3,7 @@
 load(
     "//dotnet/private:common.bzl",
     "get_nearest_compatible_target_framework",
+    "get_portable_assets",
     "is_core_framework",
     "is_greater_or_equal_framework",
     "tfm_to_nuget_framework",
@@ -14,7 +15,7 @@ load(
     "PACKAGE_CONTENT_ROOT",
     "base_path",
 )
-load("//dotnet/private/sdk:packs.bzl", "WEB_SDK", "normalize_project_sdk")
+load("//dotnet/private/sdk:frameworks.bzl", "framework_platform")
 
 # `dotnet pack`'s default for every dependency: the consumer takes its
 # assemblies but not its build logic or analyzers.
@@ -26,8 +27,7 @@ FIRST_PARTY_BUNDLE = "bundle"
 FIRST_PARTY_ERROR = "error"
 FIRST_PARTY_DEPS = [FIRST_PARTY_REFERENCE, FIRST_PARTY_BUNDLE, FIRST_PARTY_ERROR]
 
-# The shared framework a web project compiles against, from .NET Core 3.0 on.
-_ASPNETCORE_FRAMEWORK_REFERENCE = "Microsoft.AspNetCore.App"
+# Shared frameworks, and so framework references, start with .NET Core 3.0.
 _FIRST_FRAMEWORK_REFERENCE_TFM = "netcoreapp3.0"
 
 # Where NuGet looks for analyzers and source generators: `analyzers/dotnet` for
@@ -224,8 +224,11 @@ def library_layout(tfm, rid, compile_info, runtime_info, bundled, symbols, refer
     Returns:
       A struct of `files` and `symbol_files`, each a list of `(path, File)` pairs.
     """
-    lib_dir = "lib/" + tfm if rid == None else "runtimes/{}/lib/{}".format(rid, tfm)
-    ref_dir = "ref/" + tfm
+
+    # `dotnet pack` names the folder `net8.0-windows7.0`.
+    folder = tfm_to_nuget_framework(tfm) if framework_platform(tfm) else tfm
+    lib_dir = "lib/" + folder if rid == None else "runtimes/{}/lib/{}".format(rid, folder)
+    ref_dir = "ref/" + folder
 
     # Docs travel with whichever folder a compile consults.
     doc_dir = lib_dir if rid == None else ref_dir
@@ -304,14 +307,8 @@ def analyzer_layout(compile_info, runtime_info, symbols):
     else:
         (directory, analyzers) = (_ANALYZER_DIR, compile_info.analyzers)
 
-    # Exactly the assemblies the compiler was handed, minus the ones that came
-    # out of a NuGet package: the compiler running the analyzer brings Roslyn
-    # itself. A package's files are source files, which tells the two apart.
-    files = [
-        ("{}/{}".format(directory, dll.basename), dll)
-        for dll in analyzers
-        if not dll.is_source
-    ]
+    # Exactly the assemblies the compiler is handed.
+    files = [("{}/{}".format(directory, dll.basename), dll) for dll in analyzers]
 
     (beside, apart) = _pdb_entries(directory, runtime_info.pdbs, symbols)
     return struct(files = files + beside, symbol_files = apart)
@@ -400,6 +397,32 @@ def static_web_assets_props(package_id, paths):
     lines.extend(["  </ItemGroup>", "</Project>", ""])
     return "\n".join(lines)
 
+def static_web_assets_package_props(package_id):
+    """The files that make a consuming project import `STATIC_WEB_ASSETS_PROPS`.
+
+    NuGet only imports a package's `build/<package id>.props` on its own, so
+    that file imports the static web assets props, and the
+    `buildMultiTargeting` and `buildTransitive` ones chain to it, the way
+    `dotnet pack` writes them for a Razor class library.
+
+    Args:
+      package_id: The package id, which names the files.
+
+    Returns:
+      A dict of each file's contents by its path in the package.
+    """
+    build = "build/{}.props".format(package_id)
+    multi_targeting = "buildMultiTargeting/{}.props".format(package_id)
+
+    return {
+        build: _import_project(STATIC_WEB_ASSETS_PROPS.removeprefix("build/")),
+        multi_targeting: _import_project("../" + build),
+        "buildTransitive/{}.props".format(package_id): _import_project("../" + multi_targeting),
+    }
+
+def _import_project(project):
+    return "<Project>\n  <Import Project=\"{}\" />\n</Project>\n".format(_xml_escape(project))
+
 def tool_directory(tfm):
     """The in-package folder a tool's files take for a framework, without a trailing slash.
 
@@ -411,38 +434,74 @@ def tool_directory(tfm):
     """
     return "tools/{}/any".format(tfm)
 
-def tool_layout(tfm, binary_info, runtime_info, assembly_files, runtime_identifier, depsjson, runtimeconfig):
+def reject_runtime_specific_natives(runtime_info, transitive_runtime_deps, label):
+    """Fails when a tool depends on native libraries that exist for the configured runtime only.
+
+    Only NuGet packages carry native libraries for every runtime.
+
+    Args:
+      runtime_info: The `DotnetAssemblyRuntimeInfo` of the binary.
+      transitive_runtime_deps: The `DotnetAssemblyRuntimeInfo`s of its transitive dependencies.
+      label: This package's label, for messages.
+    """
+    for info in [runtime_info] + transitive_runtime_deps:
+        if not info.native or get_portable_assets(info, True):
+            continue
+
+        fail(("{}: the tool depends on {}, whose native libraries ({}) exist for the runtime " +
+              "being built alone. A tool package installs on any operating system, so the " +
+              "native libraries it ships have to come out of NuGet packages, which carry one " +
+              "for every runtime identifier.").format(
+            label,
+            info.name,
+            ", ".join(sorted({str(file.owner) if file.owner else file.path: None for file in info.native}.keys())),
+        ))
+
+def tool_layout(tfm, binary_info, runtime_info, assembly_files, depsjson, runtimeconfig, symbols):
     """Where a tool's framework-dependent publish goes for one framework.
+
+    The publish is portable: `reject_runtime_specific_natives` has ruled out
+    native libraries built here, so only NuGet packages' `runtime_targets` are
+    runtime specific.
 
     Args:
       tfm: The target framework moniker.
       binary_info: The `DotnetBinaryInfo` of the binary.
       runtime_info: The `DotnetAssemblyRuntimeInfo` of the binary.
-      assembly_files: What `collect_assembly_files` returned for it.
-      runtime_identifier: The runtime identifier the binary was built for, which
-        names the folder of any native library built alongside it.
+      assembly_files: What `collect_assembly_files` returned for it, `portable`.
       depsjson: The `deps.json` written for the package.
       runtimeconfig: The `runtimeconfig.json` written for the package.
+      symbols: "snupkg" to move the pdbs into the symbol package; otherwise
+        they stay beside the assemblies.
 
     Returns:
-      A list of `(path, File)` pairs.
+      A struct of `files` and `symbol_files`, each a list of `(path, File)`
+      pairs, and the `content_files` among `files`, at their package paths.
     """
     prefix = tool_directory(tfm) + "/"
-
-    entries = [
-        (prefix + path, file)
-        for (path, file) in publish_layout(runtime_identifier, binary_info, assembly_files, [], False)
+    content_files = [
+        struct(file = entry.file, dest = prefix + entry.dest, src = entry.src)
+        for entry in assembly_files.content_files
     ]
 
+    files = [
+        (prefix + path, file)
+        for (path, file) in publish_layout(binary_info, assembly_files, [])
+    ]
+    files.append((prefix + depsjson.basename, depsjson))
+    files.append((prefix + runtimeconfig.basename, runtimeconfig))
+
     # A publish ships the symbols of what it built, so a tool package does too.
-    for info in [runtime_info] + [dep for dep in binary_info.transitive_runtime_deps if dep.nuget_info == None]:
-        for pdb in info.pdbs:
-            entries.append((prefix + pdb.basename, pdb))
+    pdbs = [
+        (prefix + pdb.basename, pdb)
+        for info in [runtime_info] + binary_info.transitive_runtime_deps
+        if info.nuget_info == None
+        for pdb in info.pdbs
+    ]
 
-    entries.append((prefix + depsjson.basename, depsjson))
-    entries.append((prefix + runtimeconfig.basename, runtimeconfig))
-
-    return entries
+    if symbols == "snupkg":
+        return struct(files = files, symbol_files = pdbs, content_files = content_files)
+    return struct(files = files + pdbs, symbol_files = [], content_files = content_files)
 
 def dependency_group(tfm, dependencies):
     """A dependency group of the manifest, as the packer wants it.
@@ -468,41 +527,43 @@ def dependency_group(tfm, dependencies):
         ],
     )
 
-def framework_reference_group(tfm, project_sdk):
-    """The shared framework a web library's consumers need, if any.
+def framework_reference_group(tfm, framework_references):
+    """The framework reference group of a package for one framework, possibly empty.
 
     Args:
       tfm: The target framework moniker.
-      project_sdk: The `project_sdk` the library was compiled with.
+      framework_references: The framework references of the library and of
+        every assembly bundled with it, from their DotnetAssemblyRuntimeInfo.
 
     Returns:
-      A struct for the request, or None when the framework is implied.
+      A struct for the request.
     """
-    if normalize_project_sdk(project_sdk) != WEB_SDK:
-        return None
-
-    if not is_core_framework(tfm) or not is_greater_or_equal_framework(tfm, _FIRST_FRAMEWORK_REFERENCE_TFM):
-        return None
+    references = {}
+    if is_core_framework(tfm) and is_greater_or_equal_framework(tfm, _FIRST_FRAMEWORK_REFERENCE_TFM):
+        for reference in framework_references:
+            # NuGet compares framework reference names case-insensitively.
+            references.setdefault(reference.lower(), reference)
 
     return struct(
         targetFramework = tfm_to_nuget_framework(tfm),
-        frameworkReferences = [_ASPNETCORE_FRAMEWORK_REFERENCE],
+        frameworkReferences = sorted(references.values()),
     )
 
-def _check_package_path(path, label, target):
+def _check_package_path(path, label):
     for segment in path.split("/"):
         if segment in ["", ".", ".."]:
-            fail("{}: the package path \"{}\" of {} must be relative, with no empty, `.` or `..` segments".format(label, path, target.label))
+            fail("{}: the package path \"{}\" must be relative, with no empty, `.` or `..` segments".format(label, path))
     if "\\" in path:
-        fail("{}: the package path \"{}\" of {} must use forward slashes".format(label, path, target.label))
+        fail("{}: the package path \"{}\" must use forward slashes".format(label, path))
 
 def extra_files_layout(files, label, prefix = ""):
     """Places arbitrary files in the package.
 
     Args:
-      files: A dict of `Target` to in-package path. A path ending in `/` is a
-        folder every file of the target goes into by its base name; otherwise the
-        target must be exactly one file, which takes that path.
+      files: A dict of in-package path to a list of `Target`s. A path ending in
+        `/` is a folder every file of its targets goes into by its base name;
+        otherwise the path names one file, so it takes exactly one target of
+        exactly one file.
       label: This package's label, for messages.
       prefix: A folder to place everything under, with its trailing slash.
 
@@ -511,26 +572,54 @@ def extra_files_layout(files, label, prefix = ""):
     """
     entries = []
 
-    for (target, path) in files.items():
-        target_files = target.files.to_list()
-
+    for (path, targets) in files.items():
         if path.endswith("/"):
-            _check_package_path(path[:-1], label, target)
-            for file in target_files:
-                entries.append((prefix + path + file.basename, file))
-        else:
-            _check_package_path(path, label, target)
-            if len(target_files) != 1:
-                fail("{}: {} is {} files, so its package path \"{}\" has to name a folder (end in `/`)".format(label, target.label, len(target_files), path))
-            entries.append((prefix + path, target_files[0]))
+            _check_package_path(path[:-1], label)
+            for target in targets:
+                for file in target.files.to_list():
+                    entries.append((prefix + path + file.basename, file))
+            continue
+
+        _check_package_path(path, label)
+        if len(targets) != 1:
+            fail("{}: the package path \"{}\" names one file, so it takes one target, not {}; end it in `/` to make it a folder".format(label, path, len(targets)))
+
+        target = targets[0]
+        target_files = target.files.to_list()
+        if len(target_files) != 1:
+            fail("{}: {} is {} files, so its package path \"{}\" has to name a folder (end in `/`)".format(label, target.label, len(target_files), path))
+        entries.append((prefix + path, target_files[0]))
 
     return entries
+
+def reject_placed_conflicts(entries, placed, label):
+    """Fails when a placed file takes a path that a different file takes.
+
+    Stricter than `reject_conflicting_paths`, which lets files out of NuGet
+    packages through: someone chose a placed file's path, so any other file
+    there is a mistake. The same file at the same path twice is one entry.
+
+    Args:
+      entries: The `(path, File)` pairs of the package's own contents.
+      placed: The `(path, File)` pairs placed by `files`, `content_files`,
+        `readme`, `icon` and `license_file`.
+      label: This package's label, for messages.
+    """
+    taken = {}
+    for (path, file) in entries:
+        taken.setdefault(path, file)
+
+    for (path, file) in placed:
+        previous = taken.setdefault(path, file)
+        if previous.path != file.path:
+            fail("{}: {} and {} are both packed as \"{}\"; a path in a package holds one file".format(label, previous.owner, file.owner, path))
 
 def content_files_layout(files, label):
     """Places files under `contentFiles/` and describes them for the manifest.
 
     Args:
-      files: A dict of `Target` to `<language>/<framework>/<path>` under `contentFiles/`.
+      files: A dict of `<language>/<framework>/<path>` under `contentFiles/` to a
+        list of `Target`s, as `extra_files_layout` takes.
       label: This package's label, for messages.
 
     Returns:

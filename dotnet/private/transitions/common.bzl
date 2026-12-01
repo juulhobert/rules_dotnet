@@ -9,10 +9,33 @@ load(
 )
 load("//dotnet/private:portable_rids.bzl", "PORTABLE_RUNTIME_GRAPH", "to_portable_rid")
 
+# The framework a ReadyToRun publish runs on, and the project SDK of the binary
+# it publishes. See //dotnet/private/rules/ready_to_run.
+READY_TO_RUN_FRAMEWORK = "//dotnet/private/rules/ready_to_run:framework"
+READY_TO_RUN_SHARED_FRAMEWORKS = "//dotnet/private/rules/ready_to_run:shared_frameworks"
+
+# Set on the edge from a publish to its binary: that the binary is the one
+# published, the native compiler the publish asks it for, whether the publish
+# trims it, and whether it takes the runtime packs of every shared framework.
+# See //dotnet/private/rules/publish_binary.
+PUBLISHED = "//dotnet/private/rules/publish_binary:published"
+ALL_SHARED_FRAMEWORKS = "//dotnet/private/rules/publish_binary:all_shared_frameworks"
+NATIVE_COMPILER = "//dotnet/private/rules/publish_binary:native_compiler"
+TRIMMED = "//dotnet/private/rules/publish_binary:trimmed"
+
+# What every transition but the publish's leaves them at.
+NO_READY_TO_RUN = {READY_TO_RUN_FRAMEWORK: "", READY_TO_RUN_SHARED_FRAMEWORKS: "", NATIVE_COMPILER: "", PUBLISHED: False, TRIMMED: False, ALL_SHARED_FRAMEWORKS: False}
+
+# Whether //dotnet:target_framework is the framework of a .NET target that
+# depends on this one, rather than the command line's or a reset default. It
+# decides how tfm_transition picks a target's framework.
+FRAMEWORK_FROM_CONSUMER = "//dotnet/private/transitions:framework_from_consumer"
+
 # Every transition that moves the TFM/RID graph writes the same settings.
-TFM_RID_TRANSITION_OUTPUTS = ["//dotnet:target_framework", "//dotnet:rid"] + \
+TFM_RID_TRANSITION_OUTPUTS = ["//dotnet:target_framework", "//dotnet:rid", FRAMEWORK_FROM_CONSUMER] + \
                              ["//dotnet:framework_compatible_%s" % framework for framework in FRAMEWORK_COMPATIBILITY.keys()] + \
-                             ["//dotnet:rid_compatible_%s" % rid for rid in PORTABLE_RUNTIME_GRAPH.keys()]
+                             ["//dotnet:rid_compatible_%s" % rid for rid in PORTABLE_RUNTIME_GRAPH.keys()] + \
+                             NO_READY_TO_RUN.keys()
 
 def platform_to_rid():
     """Determines the .Net runtime identifier (RID) of the host that Bazel is running on.
