@@ -20,11 +20,9 @@ tar --create --auto-compress \
     --file "$GITHUB_WORKSPACE/${ARCHIVE%.tar.gz}.docs.tar.gz" .
 
 cat << EOF
-## Using Bzlmod with Bazel 7 and above
+## Usage
 
-Requirements:
-* Bazel 7.0.0 or later
-* Bzlmod must be enabled
+Requires Bazel 9.0.0 or later.
 
 1. Add to your \`MODULE.bazel\` file:
 
@@ -32,7 +30,7 @@ Requirements:
 bazel_dep(name = "rules_dotnet", version = "${TAG:1}")
 
 dotnet = use_extension("@rules_dotnet//dotnet:extensions.bzl", "dotnet")
-dotnet.toolchain(dotnet_version = "8.0.200")
+dotnet.toolchain(dotnet_version = "11.0.100")
 use_repo(dotnet, "dotnet_toolchains")
 
 register_toolchains("@dotnet_toolchains//:all")

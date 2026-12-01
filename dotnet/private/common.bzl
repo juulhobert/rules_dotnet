@@ -1,17 +1,16 @@
 """
-Rules for compatability resolution of dependencies for .NET frameworks.
+Helpers shared by the .NET rules: target frameworks, compile inputs, deps.json
+and runtimeconfig.json generation, and staging files next to an assembly.
 """
 
 load("@bazel_skylib//lib:sets.bzl", "sets")
 load("@bazel_skylib//lib:shell.bzl", "shell")
 load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
+load("//dotnet/private:nuget_version.bzl", "nuget_version")
 load(
     "//dotnet/private:providers.bzl",
     "DotnetAssemblyCompileInfo",
-    "DotnetAssemblyRuntimeInfo",
-    "DotnetDepVariantInfo",
     "DotnetTargetingPackInfo",
-    "NuGetInfo",
 )
 load("//dotnet/private:semver.bzl", "semver")
 load(
@@ -20,10 +19,23 @@ load(
     "SDK_NETCOREAPP_FRAMEWORKS",
     "SDK_NETFRAMEWORK_FRAMEWORKS",
     "SDK_NETSTANDARD_FRAMEWORKS",
+    "WINDOWS_PLATFORM",
+    "WINDOWS_PLATFORM_VERSION",
+    "base_framework",
+    "framework_platform",
+    "normalize_platform_framework",
     _DEFAULT_TARGET_FRAMEWORK = "DEFAULT_TARGET_FRAMEWORK",
     _FRAMEWORK_COMPATIBILITY = "FRAMEWORK_COMPATIBILITY",
 )
-load("//dotnet/private/sdk:packs.bzl", "WEB_SDK", "normalize_project_sdk")
+load(
+    "//dotnet/private/sdk:packs.bzl",
+    "FRAMEWORK_REFERENCES",
+    "NETCORE_FRAMEWORK",
+    "RUNTIME_PACK_LOOKUP_TABLE",
+    "SHARED_FRAMEWORKS",
+    "WINDOWS_ONLY_FRAMEWORKS",
+    "frameworks_key",
+)
 load("//dotnet/private/sdk:rids.bzl", "RUNTIME_GRAPH")
 
 def _collect_transitive():
@@ -33,30 +45,16 @@ def _collect_transitive():
         t[framework] = sets.union(sets.make([framework]), *[t[c] for c in compat])
     return t
 
-# Generated; see dotnet/private/sdk/frameworks.bzl.
+# See dotnet/private/sdk/frameworks.bzl.
 DEFAULT_TFM = _DEFAULT_TARGET_FRAMEWORK
 DEFAULT_RID = "base"
 
 # Re-exported so the many modules that read it keep loading it from here.
 FRAMEWORK_COMPATIBILITY = _FRAMEWORK_COMPATIBILITY
 
+# The PE subsystem version each framework that needs one asks for: .NET
+# Framework from 4.5 on. Every other framework leaves it to the compiler.
 _subsystem_version = {
-    "netstandard": None,
-    "netstandard1.0": None,
-    "netstandard1.1": None,
-    "netstandard1.2": None,
-    "netstandard1.3": None,
-    "netstandard1.4": None,
-    "netstandard1.5": None,
-    "netstandard1.6": None,
-    "netstandard2.0": None,
-    "netstandard2.1": None,
-    "net11": None,
-    "net20": None,
-    "net30": None,
-    "net35": None,
-    "net40": None,
-    "net403": None,
     "net45": "6.00",
     "net451": "6.00",
     "net452": "6.00",
@@ -68,19 +66,6 @@ _subsystem_version = {
     "net472": "6.00",
     "net48": "6.00",
     "net481": "6.00",
-    "netcoreapp1.0": None,
-    "netcoreapp1.1": None,
-    "netcoreapp2.0": None,
-    "netcoreapp2.1": None,
-    "netcoreapp2.2": None,
-    "netcoreapp3.0": None,
-    "netcoreapp3.1": None,
-    "net5.0": None,
-    "net6.0": None,
-    "net7.0": None,
-    "net8.0": None,
-    "net9.0": None,
-    "net10.0": None,
 }
 
 _net = FRAMEWORK_COMPATIBILITY.keys().index("net11")
@@ -90,6 +75,13 @@ NET_FRAMEWORKS = FRAMEWORK_COMPATIBILITY.keys()[_net:_cor]
 COR_FRAMEWORKS = FRAMEWORK_COMPATIBILITY.keys()[_cor:]
 TRANSITIVE_FRAMEWORK_COMPATIBILITY = _collect_transitive()
 
+# Each framework's compatible frameworks, most specific first. FRAMEWORK_COMPATIBILITY
+# lists each family oldest to newest, so the later a framework, the more specific.
+_NEAREST_FIRST = {
+    tfm: [candidate for candidate in reversed(FRAMEWORK_COMPATIBILITY.keys()) if sets.contains(compatible, candidate)]
+    for (tfm, compatible) in TRANSITIVE_FRAMEWORK_COMPATIBILITY.items()
+}
+
 def tfm_to_semver(tfm):
     """Converts a target framework moniker to a semver version.
 
@@ -98,6 +90,7 @@ def tfm_to_semver(tfm):
     Returns:
         The semver version
     """
+    tfm = base_framework(tfm)
     if tfm.startswith("netstandard"):
         return "{}.0".format(tfm.replace("netstandard", ""))
     elif tfm.startswith("netcoreapp"):
@@ -105,10 +98,10 @@ def tfm_to_semver(tfm):
     elif tfm.startswith("net"):
         return "{}.0".format(tfm.replace("net", ""))
     else:
-        fail("Could not get tfm semver version: {}", tfm)
+        fail("Could not get tfm semver version: {}".format(tfm))
 
 def is_debug(ctx):
-    return ctx.var["COMPILATION_MODE"] == "dbg" or ctx.var["COMPILATION_MODE"] == "fastbuild"
+    return ctx.var["COMPILATION_MODE"] in ["dbg", "fastbuild"]
 
 def use_highentropyva(tfm):
     return tfm not in ["net20", "net40"]
@@ -119,6 +112,24 @@ def is_standard_framework(tfm):
 def is_core_framework(tfm):
     return _tfm_family(tfm) == _NETCOREAPP
 
+def is_netframework(tfm):
+    return _tfm_family(tfm) == _NETFRAMEWORK
+
+def netframework_runtime_identifier(runtime_identifier):
+    """The Windows runtime identifier with the architecture of `runtime_identifier`.
+
+    .NET Framework only runs on Windows: `linux-x64` gives `win-x64`.
+
+    Args:
+        runtime_identifier: A runtime identifier.
+
+    Returns:
+        The Windows runtime identifier of the same architecture.
+    """
+    if runtime_identifier.startswith("win") or "-" not in runtime_identifier:
+        return runtime_identifier
+    return "win-" + runtime_identifier.rsplit("-", 1)[-1]
+
 def is_greater_or_equal_framework(tfm1, tfm2):
     """Returns true if tfm1 is greater or equal to tfm2
 
@@ -128,10 +139,8 @@ def is_greater_or_equal_framework(tfm1, tfm2):
     Returns:
         True if tfm1 is greater or equal to tfm2
     """
-    keys = list(FRAMEWORK_COMPATIBILITY.keys())
-    if keys.index(tfm1) >= keys.index(tfm2):
-        return True
-    return False
+    keys = FRAMEWORK_COMPATIBILITY.keys()
+    return keys.index(tfm1) >= keys.index(tfm2)
 
 # The first SDK that gives an F# reference assembly a deterministic MVID.
 # https://github.com/dotnet/fsharp/pull/19801
@@ -174,7 +183,7 @@ def get_toolchain(ctx):
         The `ToolchainInfo` of the resolved .Net toolchain.
     """
 
-    return ctx.toolchains["//dotnet:toolchain_type"]
+    return ctx.toolchains["//dotnet/toolchain:toolchain_type"]
 
 def targets_windows(ctx):
     """Whether the target platform is Windows.
@@ -212,29 +221,16 @@ def get_csharp_compiler_worker(ctx):
         ctx: The rule context.
 
     Returns:
-        A struct with an `executable` and a `prune_unused_references` flag, or
-        None when the compile should use the wrapper script instead.
+        The worker's `FilesToRunProvider`, or None when the compile should use
+        the wrapper script instead.
     """
-
-    prune_unused_references = ctx.attr._prune_unused_references[BuildSettingInfo].value
 
     # compiler_worker_binary drops the attribute: the workers are the targets
     # that cannot be compiled by the worker.
     if not hasattr(ctx.attr, "_csharp_compiler_worker"):
         return None
 
-    executable = _worker_executable(ctx.attr._csharp_compiler_worker)
-
-    if executable == None:
-        if prune_unused_references:
-            fail("//dotnet/settings:prune_unused_references needs //dotnet/settings:use_compiler_worker, " +
-                 "because it is the worker that reads the compiled output to work out which references went unused.")
-        return None
-
-    return struct(
-        executable = executable,
-        prune_unused_references = prune_unused_references,
-    )
+    return _worker_executable(ctx.attr._csharp_compiler_worker)
 
 def get_fsharp_compiler_worker(ctx):
     """The persistent worker to compile F# with, if it is enabled.
@@ -249,24 +245,51 @@ def get_fsharp_compiler_worker(ctx):
 
     return _worker_executable(ctx.attr._fsharp_compiler_worker)
 
-def _format_ref_with_overrides(assembly):
-    # See https://github.com/bazel-contrib/rules_dotnet/issues/405
-    # The following files should not be passed as references to the compiler
-    if assembly.path.endswith("System.EnterpriseServices.Thunk.dll") or assembly.path.endswith("System.EnterpriseServices.Wrapper.dll"):
-        return None
-    return "-r:" + assembly.path
+def resolve_tristate(value, default):
+    """Resolves a `"true"`, `"false"`, or `"default"` attribute, where `"default"` takes `default`."""
+    return default if value == "default" else value == "true"
 
-def format_ref_arg(args, refs):
-    """Takes
+def resolve_enable_net_analyzers(ctx):
+    return resolve_tristate(ctx.attr.enable_net_analyzers, ctx.attr._enable_net_analyzers[BuildSettingInfo].value)
+
+def resolve_enforce_code_style_in_build(ctx):
+    return resolve_tristate(ctx.attr.enforce_code_style_in_build, ctx.attr._enforce_code_style_in_build[BuildSettingInfo].value)
+
+# Assemblies that must not be handed to the compiler or PresentationBuildTasks as references.
+# See https://github.com/bazel-contrib/rules_dotnet/issues/405
+_UNREFERENCEABLE_ASSEMBLIES = ("System.EnterpriseServices.Thunk.dll", "System.EnterpriseServices.Wrapper.dll")
+
+def referenceable_path(assembly):
+    """The path of a reference assembly, or None for one no tool may be handed.
 
     Args:
-        args: The args object that will be sent into the compilation action
-        refs: List of all references that are being sent into the compilation action
+      assembly: A reference assembly.
+
     Returns:
-        The updated args object
+      Its path, or None.
+    """
+    return None if assembly.path.endswith(_UNREFERENCEABLE_ASSEMBLIES) else assembly.path
+
+def _format_ref(assembly):
+    path = referenceable_path(assembly)
+    return None if path == None else "-r:" + path
+
+def _format_quoted_ref(assembly):
+    path = referenceable_path(assembly)
+    return None if path == None else "-r:\"" + path + "\""
+
+def format_ref_arg(args, refs, quote = False):
+    """Adds a `-r:` argument for each reference assembly to `args`.
+
+    Args:
+        args: The Args object of the compilation action.
+        refs: A depset of the reference assemblies.
+        quote: Quote each path, for compilers whose response file splits on whitespace.
+    Returns:
+        `args`.
     """
 
-    args.add_all(refs, map_each = _format_ref_with_overrides)
+    args.add_all(refs, map_each = _format_quoted_ref if quote else _format_ref)
 
     return args
 
@@ -295,150 +318,180 @@ def _resolve_analyzers(direct, transitive):
 
     return depset(resolved.values())
 
+def _internals(assembly):
+    if not assembly.internals_visible_to:
+        return []
+    friends = tuple(assembly.internals_visible_to)
+    return [(ref, iref, friends) for ref, iref in zip(assembly.refs, assembly.irefs)]
+
+def _friend_irefs(name, internals):
+    """Maps each ref that grants `name` its internals to the iref that carries them.
+
+    Args:
+        name: The name of the assembly being compiled.
+        internals: Depsets of `(ref, iref, friends)`, as in `transitive_internals`.
+
+    Returns:
+        A dict of ref File to iref File.
+    """
+    return {
+        ref: iref
+        for ref, iref, friends in depset(transitive = internals).to_list()
+        if name in friends
+    }
+
+def _ref_assembly_name(file):
+    return file.basename.lower().replace(".dll", "")
+
+def _references_dependency(assembly, pack, superseded):
+    """Whether to compile against a dependency rather than the targeting pack's copy of it.
+
+    A dependency that the pack also provides wins only when it is newer than the
+    pack's minimum version, and then supersedes the pack's reference assembly. One
+    that sets no version is never newer.
+
+    Args:
+        assembly: The dependency's `DotnetAssemblyCompileInfo`.
+        pack: The `DotnetTargetingPackInfo`, or None.
+        superseded: The pack assemblies superseded so far, by lower-cased name.
+            Updated in place.
+
+    Returns:
+        True if the dependency is referenced.
+    """
+    if not pack:
+        return True
+
+    name = assembly.name.lower()
+    if name in pack.targeting_pack_overrides:
+        minimum_version = pack.targeting_pack_overrides[name]
+    elif name in pack.framework_list and name not in superseded:
+        minimum_version = pack.framework_list[name]["version"]
+    else:
+        return True
+
+    if not nuget_version.is_newer(assembly.version, minimum_version):
+        return False
+
+    superseded[name] = True
+    return True
+
+def _pack_reference_assemblies(pack, superseded):
+    """The targeting pack's reference assemblies, less those a dependency supersedes."""
+    if not pack:
+        return depset()
+
+    # A superseded assembly need not be in `framework_list`: System.Security.Cryptography.Xml
+    # has a minimum version for net8.0, but only the `web` framework provides it.
+    if not [name for name in superseded if name in pack.framework_list]:
+        # Share the depset the pack resolved once.
+        return pack.framework_files_depset
+
+    files = list(pack.framework_files)
+    for (name, entry) in pack.framework_list.items():
+        if entry["file"] != None and name not in superseded:
+            files.append(entry["file"])
+    return depset(files)
+
+_ANALYZER_FIELDS = ["analyzers", "analyzers_csharp", "analyzers_fsharp", "analyzers_vb"]
+
 def collect_compile_info(name, deps, targeting_pack, exports, strict_deps):
-    """Determine the transitive dependencies by the target framework.
+    """Collects what a compilation references from its dependencies and targeting pack.
 
     Args:
         name: The name of the assembly that is being compiled.
         deps: Dependencies that the compilation target depends on.
-        targeting_pack: Targeting pack that the compilation target depends on.
-        exports: Exported targets
-        strict_deps: Whether or not to use strict dependencies.
+        targeting_pack: Targeting pack that the compilation target depends on, or None.
+        exports: Exported targets.
+        strict_deps: Whether only direct dependencies and their exports are referenced.
 
     Returns:
-        A collection of the references, analyzers and runfiles.
+        A tuple of: the reference assemblies to compile against; the public
+        reference closure for `transitive_refs`; the common, C#, F# and VB
+        analyzers; the compile data; the targeting pack's reference assemblies;
+        the reference assemblies of `exports`; and `transitive_internals`.
     """
+    pack = targeting_pack[DotnetTargetingPackInfo] if targeting_pack else None
+    superseded = {}
+
     direct_iref = []
     direct_ref = []
-    transitive_ref = []
-    transitive_ref_depsets = []
-    direct_compile_data = []
-    transitive_compile_data = []
-    direct_analyzers = []
-    direct_analyzers_csharp = []
-    direct_analyzers_fsharp = []
-    direct_analyzers_vb = []
-    transitive_analyzers = []
-    transitive_analyzers_csharp = []
-    transitive_analyzers_fsharp = []
-    transitive_analyzers_vb = []
-
-    exports_files = []
-
-    targeting_pack_info = None
-    targeting_pack_overrides = {}
-    framework_list = {}
-
-    # The pack has already resolved its FrameworkList to ref files. A dependency
-    # that supersedes one of them narrows that set, which needs a copy of the
-    # pack's dict; hold the pack's own until that actually happens.
-    narrowed = False
-
-    if targeting_pack:
-        targeting_pack_info = targeting_pack[DotnetTargetingPackInfo]
-        targeting_pack_overrides = targeting_pack_info.targeting_pack_overrides
-        framework_list = targeting_pack_info.framework_list
-
-        direct_compile_data.extend(targeting_pack_info.compile_data)
+    direct_analyzers = {field: [] for field in _ANALYZER_FIELDS}
+    direct_compile_data = list(pack.compile_data) if pack else []
+    direct_internals = []
 
     for dep in deps:
         assembly = dep[DotnetAssemblyCompileInfo]
-        dep_name = assembly.name.lower()
 
-        # `targeting_pack_overrides` gives minimum versions for assemblies;
-        # `framework_list` gives reference assemblies the pack contributes even
-        # when the target does not depend on them explicitly.
-        minimum_version = None
-        if dep_name in targeting_pack_overrides:
-            minimum_version = targeting_pack_overrides[dep_name]
-        elif dep_name in framework_list:
-            minimum_version = framework_list[dep_name]["version"]
-
-        add_to_output = True
-        if minimum_version != None:
-            # An explicit dependency newer than the minimum supersedes the pack's
-            # own reference assembly, which has to go to avoid a conflict. The
-            # pop() is a no-op when `framework_list` never contributed one: not
-            # every assembly with a minimum version is in it for every
-            # `project_sdk`. System.Security.Cryptography.Xml, for example, has a
-            # minimum version for net8.0 but is only contributed by the
-            # `project_sdk = "web"` (ASP.NET) framework.
-            add_to_output = semver.to_comparable(assembly.version) > semver.to_comparable(minimum_version, relaxed = True)
-            if add_to_output:
-                if not narrowed:
-                    framework_list = dict(framework_list)
-                    narrowed = True
-                framework_list.pop(dep_name, None)
-
-        if add_to_output:
+        if _references_dependency(assembly, pack, superseded):
             direct_iref.extend(assembly.irefs if name in assembly.internals_visible_to else assembly.refs)
             direct_ref.extend(assembly.refs)
-            direct_analyzers.extend(assembly.analyzers)
-            direct_analyzers_csharp.extend(assembly.analyzers_csharp)
-            direct_analyzers_fsharp.extend(assembly.analyzers_fsharp)
-            direct_analyzers_vb.extend(assembly.analyzers_vb)
+            for field in _ANALYZER_FIELDS:
+                direct_analyzers[field].extend(getattr(assembly, field))
             direct_compile_data.extend(assembly.compile_data)
+            direct_internals.extend(_internals(assembly))
 
-        # We take all the exports of each dependency and add them
-        # to the direct refs.
         direct_iref.extend(assembly.exports)
 
-        # This is not a complete solution since we are not comparing assembly versions
-        # Transitive dependency resolution is very complicated.
-        if not strict_deps:
-            # The compiler must not be handed an assembly that this target's
-            # targeting pack already provides, so filter the closure down to the
-            # reference arguments of this compilation.
-            for transitive_assembly in assembly.transitive_refs.to_list():
-                transitive_name = transitive_assembly.basename.replace(".dll", "").lower()
-                if transitive_name not in targeting_pack_overrides and transitive_name not in framework_list:
-                    transitive_ref.append(transitive_assembly)
+    transitive_ref = []
+    transitive_ref_depsets = []
+    transitive_analyzers = {field: [] for field in _ANALYZER_FIELDS}
+    transitive_compile_data = []
+    if not strict_deps:
+        dep_infos = [dep[DotnetAssemblyCompileInfo] for dep in deps]
+        transitive_ref_depsets = [assembly.transitive_refs for assembly in dep_infos]
+        for field in _ANALYZER_FIELDS:
+            transitive_analyzers[field] = [getattr(assembly, "transitive_" + field) for assembly in dep_infos]
+        transitive_compile_data = [assembly.transitive_compile_data for assembly in dep_infos]
 
-            # The provider keeps the deps' depsets, so every consumer shares one
-            # copy of the closure and filters it against its own targeting pack.
-            transitive_ref_depsets.append(assembly.transitive_refs)
+        # Of the assemblies the targeting pack provides, the compiler only gets
+        # the pack's copy or a direct dependency that supersedes it, never one
+        # from the closure. Transitive assembly versions are not compared.
+        if pack:
+            transitive_ref = [
+                ref
+                for ref in depset(transitive = transitive_ref_depsets).to_list()
+                if _ref_assembly_name(ref) not in pack.targeting_pack_overrides and
+                   _ref_assembly_name(ref) not in pack.framework_list
+            ]
+        else:
+            transitive_ref = depset(transitive = transitive_ref_depsets).to_list()
 
-            transitive_analyzers.append(assembly.transitive_analyzers)
-            transitive_analyzers_csharp.append(assembly.transitive_analyzers_csharp)
-            transitive_analyzers_fsharp.append(assembly.transitive_analyzers_fsharp)
-            transitive_analyzers_vb.append(assembly.transitive_analyzers_vb)
-            transitive_compile_data.append(assembly.transitive_compile_data)
+    # A friend reaching an assembly through an export or the closure gets its
+    # iref in place of its ref, never both: of two reference assemblies with
+    # the same identity, fsc keeps the first and csc the last.
+    deps_internals = [dep[DotnetAssemblyCompileInfo].transitive_internals for dep in deps]
+    friend_irefs = _friend_irefs(name, deps_internals)
+    if friend_irefs:
+        direct_iref = [friend_irefs.get(ref, ref) for ref in direct_iref]
+        transitive_ref = [friend_irefs.get(ref, ref) for ref in transitive_ref]
 
-    if targeting_pack_info:
+    if pack:
         # Last, so a dependency wins a file name clash: it contributes analyzers
         # only once it has superseded the pack's reference assembly, so its
         # analyzer is the one that matches the refs. See `_resolve_analyzers`.
-        direct_analyzers.extend(targeting_pack_info.analyzers)
-        direct_analyzers_csharp.extend(targeting_pack_info.analyzers_csharp)
-        direct_analyzers_fsharp.extend(targeting_pack_info.analyzers_fsharp)
-        direct_analyzers_vb.extend(targeting_pack_info.analyzers_vb)
+        for field in _ANALYZER_FIELDS:
+            direct_analyzers[field].extend(getattr(pack, field))
 
-    if not narrowed:
-        # Nothing was superseded, so share the depset the pack resolved once.
-        framework_files = targeting_pack_info.framework_files_depset if targeting_pack_info else depset()
-    else:
-        narrowed_files = list(targeting_pack_info.framework_files)
-        for file in framework_list.values():
-            if file["file"] != None:
-                narrowed_files.append(file["file"])
-        framework_files = depset(narrowed_files)
-
+    exports_files = []
     for export in exports:
         assembly = export[DotnetAssemblyCompileInfo]
         exports_files.extend(assembly.refs)
+        direct_internals.extend(_internals(assembly))
 
     return (
         # Filtered and flat: the compiler's reference arguments.
         depset(direct = direct_iref, transitive = [depset(transitive_ref)]),
         # Unfiltered and structurally shared: only ever read back out of a provider.
         depset(direct = direct_ref, transitive = transitive_ref_depsets),
-        _resolve_analyzers(direct_analyzers, transitive_analyzers),
-        _resolve_analyzers(direct_analyzers_csharp, transitive_analyzers_csharp),
-        _resolve_analyzers(direct_analyzers_fsharp, transitive_analyzers_fsharp),
-        _resolve_analyzers(direct_analyzers_vb, transitive_analyzers_vb),
+        _resolve_analyzers(direct_analyzers["analyzers"], transitive_analyzers["analyzers"]),
+        _resolve_analyzers(direct_analyzers["analyzers_csharp"], transitive_analyzers["analyzers_csharp"]),
+        _resolve_analyzers(direct_analyzers["analyzers_fsharp"], transitive_analyzers["analyzers_fsharp"]),
+        _resolve_analyzers(direct_analyzers["analyzers_vb"], transitive_analyzers["analyzers_vb"]),
         depset(direct = direct_compile_data, transitive = transitive_compile_data),
-        framework_files,
+        _pack_reference_assemblies(pack, superseded),
         exports_files,
+        depset(direct_internals, transitive = [] if strict_deps else deps_internals),
     )
 
 def collect_transitive_runfiles(ctx, assembly_runtime_info, deps):
@@ -467,29 +520,8 @@ def collect_transitive_runfiles(ctx, assembly_runtime_info, deps):
     return runfiles.merge_all(transitive_runfiles)
 
 def get_framework_version_info(tfm):
-    return _subsystem_version[tfm]
-
-def get_highest_compatible_target_framework(incoming_tfm, tfms):
-    """Returns the highest compatible framework version for the incoming_tfm.
-
-    Args:
-      incoming_tfm: The target framework of the incoming binary
-      tfms: A list of target frameworks
-    Returns:
-        The highest compatible framework version
-    """
-    if incoming_tfm in tfms:
-        return incoming_tfm
-
-    if FRAMEWORK_COMPATIBILITY[incoming_tfm] == None:
-        fail("Target framework moniker is not supported/valid: {}", incoming_tfm)
-
-    incoming_tfm_index = FRAMEWORK_COMPATIBILITY.keys().index(incoming_tfm)
-    for tfm in reversed(FRAMEWORK_COMPATIBILITY.keys()[:incoming_tfm_index]):
-        if tfm in tfms:
-            return tfm
-
-    return None
+    """The PE subsystem version to compile `tfm` with, or None to leave it to the compiler."""
+    return _subsystem_version.get(tfm)
 
 _NUGET_FRAMEWORK_IDENTIFIERS = {
     ".netcoreapp": "netcoreapp",
@@ -515,8 +547,22 @@ def nuget_framework_to_tfm(framework):
       The matching target framework moniker, or None when it is not a
       framework that rules_dotnet supports.
     """
-    framework = framework.strip().lower()
+    framework = normalize_platform_framework(framework.strip().lower())
 
+    if framework in FRAMEWORK_COMPATIBILITY:
+        return framework
+
+    # A platform specific framework whose base is spelled out in full.
+    (base, separator, platform) = framework.partition("-")
+    if separator and platform and not base.startswith(".netportable"):
+        base_tfm = _nuget_framework_to_tfm(base)
+        tfm = normalize_platform_framework("{}-{}".format(base_tfm, platform)) if base_tfm else None
+        return tfm if tfm in FRAMEWORK_COMPATIBILITY else None
+
+    return _nuget_framework_to_tfm(framework)
+
+def _nuget_framework_to_tfm(framework):
+    """`nuget_framework_to_tfm` for a lower cased framework of no platform."""
     if framework in FRAMEWORK_COMPATIBILITY:
         return framework
 
@@ -597,6 +643,10 @@ def tfm_to_nuget_framework(tfm):
     if tfm.startswith("netcoreapp"):
         return ".NETCoreApp" + tfm[len("netcoreapp"):]
 
+    # `dotnet pack` includes the Windows version: `net8.0-windows7.0`.
+    if framework_platform(tfm) == WINDOWS_PLATFORM:
+        return "{}-{}{}".format(base_framework(tfm), WINDOWS_PLATFORM, WINDOWS_PLATFORM_VERSION)
+
     # `net5.0` and later carry their dot already; `net472` is `4.7.2`.
     if "." in tfm:
         return tfm
@@ -616,14 +666,79 @@ def get_nearest_compatible_target_framework(incoming_tfm, tfms):
     Returns:
       The best match, or None if none of `tfms` is compatible.
     """
-    compatible = TRANSITIVE_FRAMEWORK_COMPATIBILITY.get(incoming_tfm)
-    if compatible == None:
+    candidates = _NEAREST_FIRST.get(incoming_tfm)
+    if candidates == None:
         fail("Target framework moniker is not supported/valid: {}".format(incoming_tfm))
 
-    # FRAMEWORK_COMPATIBILITY is ordered oldest to newest within a family, so
-    # the last compatible entry is the most specific match.
-    for tfm in reversed(FRAMEWORK_COMPATIBILITY.keys()):
-        if tfm in tfms and sets.contains(compatible, tfm):
+    for tfm in candidates:
+        if tfm in tfms:
+            return tfm
+
+    return None
+
+# The .NET Framework versions a .NET Core 2.0 or later target falls back to when
+# a dependency has nothing compatible, in the order NuGet tries them. The SDK's
+# `AssetTargetFallback`, from Microsoft.NET.TargetFrameworkInference.targets.
+_ASSET_TARGET_FALLBACK = ["net461", "net462", "net47", "net471", "net472", "net48", "net481"]
+
+def get_dependency_target_framework(consumer_tfm, tfms):
+    """Returns the entry of `tfms` that a target built for `consumer_tfm` uses.
+
+    As NuGet picks a project reference's framework: the nearest compatible one,
+    else, for .NET Core 2.0 and later, a .NET Framework one through
+    `AssetTargetFallback` (where MSBuild warns with NU1702).
+
+    Args:
+      consumer_tfm: The target framework of the depending target.
+      tfms: The frameworks the dependency can be built for.
+
+    Returns:
+      The framework to build the dependency for, or None if none is usable.
+    """
+    nearest = get_nearest_compatible_target_framework(consumer_tfm, tfms)
+    if nearest or not sets.contains(TRANSITIVE_FRAMEWORK_COMPATIBILITY[consumer_tfm], "netcoreapp2.0"):
+        return nearest
+
+    for fallback in _ASSET_TARGET_FALLBACK:
+        nearest = get_nearest_compatible_target_framework(fallback, tfms)
+        if nearest:
+            return nearest
+
+    return None
+
+def get_newest_target_framework(requested_tfm, tfms):
+    """Returns the newest entry of `tfms` up to `requested_tfm`, in any framework family.
+
+    What a target builds for when no .NET target depends on it, as on the
+    command line, so that a .NET Framework target still builds on its own. .NET
+    ranks above .NET Framework, which ranks above .NET Standard, and `-windows`
+    counts as the release it is specific to.
+
+    Args:
+      requested_tfm: The configuration's target framework.
+      tfms: The frameworks the target can be built for.
+
+    Returns:
+      The framework to build the target for, or None if none qualifies.
+    """
+    if requested_tfm in tfms:
+        return requested_tfm
+
+    if requested_tfm not in FRAMEWORK_COMPATIBILITY:
+        fail("Target framework moniker is not supported/valid: {}".format(requested_tfm))
+
+    # FRAMEWORK_COMPATIBILITY lists .NET Standard, then .NET Framework, then
+    # .NET, each oldest to newest, with a Windows specific framework right
+    # after the release it is specific to and so no newer than.
+    frameworks = FRAMEWORK_COMPATIBILITY.keys()
+    end = frameworks.index(requested_tfm) + 1
+    for tfm in frameworks[end:]:
+        if base_framework(tfm) != base_framework(requested_tfm):
+            break
+        end += 1
+
+    for tfm in reversed(frameworks[:end]):
+        if tfm in tfms:
             return tfm
 
     return None
@@ -650,6 +765,25 @@ def get_highest_compatible_runtime_identifier(incoming_rid, rids):
 
     return None
 
+def shipped_shared_frameworks(target_framework, runtime_identifier):
+    """The shared frameworks that ship a runtime pack for a framework and runtime identifier.
+
+    Args:
+      target_framework: The target framework.
+      runtime_identifier: The runtime identifier.
+
+    Returns:
+      The shared frameworks, as `resolve_framework_references` returns them.
+    """
+    frameworks = {}
+    for framework in SHARED_FRAMEWORKS:
+        candidate = frameworks | {framework: None}
+        rids = RUNTIME_PACK_LOOKUP_TABLE[frameworks_key(candidate, profiles = False)].get(base_framework(target_framework), {})
+        if get_highest_compatible_runtime_identifier(runtime_identifier, rids.keys()):
+            frameworks = candidate
+
+    return frameworks
+
 def get_nuget_relative_path(file):
     """Returns NuGet package relative path of a file that is part of a NuGet package
 
@@ -663,22 +797,6 @@ def get_nuget_relative_path(file):
     # The path of the files is of the form external/<packagename>.v<version>/<path within nuget package>
     # So we remove the first two parts of the path to get the path within the nuget package.
     return "/".join(file.path.split("/")[2:])
-
-def transform_deps(deps):
-    """Transforms a [Target] into [DotnetDepVariantInfo].
-
-    This helper function is used to transform ctx.attr.deps into
-    [DotnetDepVariantInfo].
-    Args:
-        deps (list of Targets): Dependencies coming from ctx.attr.deps
-    Returns:
-        list of DotnetDepVariantInfos.
-    """
-    return [DotnetDepVariantInfo(
-        label = dep.label,
-        assembly_runtime_info = dep[DotnetAssemblyRuntimeInfo] if DotnetAssemblyRuntimeInfo in dep else None,
-        nuget_info = dep[NuGetInfo] if NuGetInfo in dep else None,
-    ) for dep in deps]
 
 def generate_warning_args(
         args,
@@ -722,7 +840,7 @@ _NETCOREAPP = "netcoreapp"
 _NETFRAMEWORK = "netframework"
 
 # SDK-recognised frameworks per family, ascending. Anything absent (net11,
-# net403) gets no `*_OR_GREATER` symbol. Generated -- see dotnet/private/sdk/gen.
+# net403) gets no `*_OR_GREATER` symbol. See dotnet/private/sdk/frameworks.bzl.
 _SDK_TFMS_BY_FAMILY = {
     _NETCOREAPP: SDK_NETCOREAPP_FRAMEWORKS,
     _NETFRAMEWORK: SDK_NETFRAMEWORK_FRAMEWORKS,
@@ -734,6 +852,7 @@ _NET5 = [5, 0]
 
 def _tfm_family(tfm):
     """Classifies a target framework moniker into an SDK framework family."""
+    tfm = base_framework(tfm)
     if tfm.startswith("netstandard"):
         return _NETSTANDARD
     if tfm.startswith("netcoreapp"):
@@ -756,6 +875,7 @@ def tfm_version(tfm):
     Returns:
         The version as a list of ints.
     """
+    tfm = base_framework(tfm)
     digits = tfm
     for prefix in ["netstandard", "netcoreapp", "net"]:
         if tfm.startswith(prefix):
@@ -844,6 +964,14 @@ def _compute_framework_preprocessor_symbols(tfm):
         if candidate_version <= version:
             defines.append(symbol)
 
+    # As the SDK's GenerateTargetPlatformDefineConstants and
+    # GeneratePlatformCompatibleDefineConstants. 7.0 is the first Windows
+    # version the SDK knows, so there are no lower `_OR_GREATER` symbols.
+    if framework_platform(tfm) == WINDOWS_PLATFORM and is_net5_or_greater:
+        platform = WINDOWS_PLATFORM.upper()
+        platform_version = WINDOWS_PLATFORM_VERSION.replace(".", "_")
+        defines += [platform, platform + platform_version, platform + platform_version + "_OR_GREATER"]
+
     return defines
 
 def default_csharp_lang_version(tfm, sdk_default):
@@ -874,9 +1002,7 @@ def default_csharp_lang_version(tfm, sdk_default):
 
     return selected
 
-# Both of these are called once per target per framework during analysis, and
-# the input domain is the known framework set, so they are computed once here
-# rather than on every call.
+# Computed once rather than per target: the input domain is the known framework set.
 _FRAMEWORK_PREPROCESSOR_SYMBOLS = {
     tfm: _compute_framework_preprocessor_symbols(tfm)
     for tfm in FRAMEWORK_COMPATIBILITY
@@ -891,7 +1017,8 @@ def framework_preprocessor_symbols(tfm):
     Returns:
         A list of preprocessor symbols.
     """
-    return _FRAMEWORK_PREPROCESSOR_SYMBOLS.get(tfm, _compute_framework_preprocessor_symbols(tfm))
+    symbols = _FRAMEWORK_PREPROCESSOR_SYMBOLS.get(tfm)
+    return symbols if symbols != None else _compute_framework_preprocessor_symbols(tfm)
 
 def is_from_nuget_package(dep):
     """Whether a dependency was unpacked from a `.nupkg`.
@@ -905,6 +1032,21 @@ def is_from_nuget_package(dep):
         True if the dependency came out of a NuGet package.
     """
     return dep.nuget_info != None and dep.nuget_info.nupkg != None
+
+def get_portable_assets(dep, portable):
+    """The assets a portable app takes from a dependency in place of `libs` and `native`.
+
+    Args:
+        dep: (DotnetAssemblyRuntimeInfo) The dependency.
+        portable: Whether the app runs on any runtime, as a .NET tool does.
+    Returns:
+        The package's `NuGetPortableAssetsInfo`, or None when the app is not
+        portable or the dependency has none.
+    """
+    if not portable or dep.nuget_info == None:
+        return None
+
+    return dep.nuget_info.portable_assets
 
 def runtime_target_path(file):
     """The key a native asset takes in the `runtimeTargets` of a deps.json.
@@ -934,6 +1076,261 @@ def _get_resource_assembly_locale(file):
     """
     return file.dirname.split("/")[-1]
 
+def _depsjson_runtime_asset(version):
+    """The properties of a `runtime` asset in a deps.json, from its library's version.
+
+    The host reads `assemblyVersion` as a `System.Version`, two to four numbers,
+    to choose between an app's assembly and a framework's of the same name: the
+    higher wins. A missing value and one it cannot parse are the same to it, no
+    version at all, which any framework assembly beats. So the value is written
+    padded to four numbers, as the framework's own deps.json spells it, and left
+    out when the library has no version that maps to one.
+
+    Args:
+        version: The library's version, a NuGet version string or "".
+
+    Returns:
+        A dict for the asset's entry in `runtime`.
+    """
+
+    # `error` also rejects a component above 65535, which `assembly_version`
+    # would fail on.
+    if not version or nuget_version.error(version):
+        return {}
+    return {"assemblyVersion": nuget_version.assembly_version(version)}
+
+def _lib_assembly_name(file):
+    return file.basename.lower().replace(".dll", "")
+
+# A .NET application ranks the frameworks it can use in the same order whatever
+# its own version, so the newest framework, which can use them all, ranks a
+# library's configurations for any application. FRAMEWORK_COMPATIBILITY lists
+# it last.
+_ANY_APPLICATION = FRAMEWORK_COMPATIBILITY.keys()[-1]
+
+def _library_identity(dep):
+    """What every configuration of one library shares: its package or its target."""
+    if is_from_nuget_package(dep):
+        return dep.nuget_info.nupkg.path
+    files = dep.libs + dep.native
+    return str(files[0].owner) if files else None
+
+def _variant_framework(dep):
+    """The framework a configuration was built, or its package's assets picked, for.
+
+    Read off the assembly's folder, `<target>/<tfm>/` or a package's `lib/<tfm>/`.
+    """
+    if not dep.libs:
+        return None
+    folder = dep.libs[0].dirname.rpartition("/")[2]
+    return folder if folder in FRAMEWORK_COMPATIBILITY else None
+
+def _preferred_variant(variants):
+    """The position of the configuration an application loads, as NuGet would pick its assets."""
+    by_framework = {}
+    for (position, dep) in enumerate(variants):
+        framework = _variant_framework(dep)
+        if framework:
+            by_framework.setdefault(framework, position)
+
+    chosen = get_dependency_target_framework(_ANY_APPLICATION, by_framework.keys())
+    return by_framework[chosen] if chosen else 0
+
+def select_runtime_variants(transitive_runtime_deps):
+    """Keeps one configuration of each library: the one the application loads.
+
+    A library is built once per framework its consumers ask for, so a .NET
+    application can reach a multi-targeted library both as `netstandard2.0`
+    and, through a .NET Framework library, as `net48`. Only one `Shared.dll`
+    can be loaded or published, and deps.json and the publish have to agree on
+    it: the nearest framework, .NET Framework only when nothing else fits.
+
+    Different targets that build the same assembly are all kept, for the
+    publish to report.
+
+    Args:
+        transitive_runtime_deps: The application's `DotnetAssemblyRuntimeInfo`s.
+
+    Returns:
+        `transitive_runtime_deps`, in order, without the other configurations.
+    """
+    by_library = {}
+    for (index, dep) in enumerate(transitive_runtime_deps):
+        by_library.setdefault("{}/{}".format(dep.name, dep.version), []).append(index)
+
+    dropped = {}
+    for indices in by_library.values():
+        if len(indices) == 1:
+            continue
+
+        by_identity = {}
+        for index in indices:
+            identity = _library_identity(transitive_runtime_deps[index])
+            if identity != None:
+                by_identity.setdefault(identity, []).append(index)
+
+        for variants in by_identity.values():
+            kept = variants[_preferred_variant([transitive_runtime_deps[index] for index in variants])]
+            for index in variants:
+                if index != kept:
+                    dropped[index] = None
+
+    if not dropped:
+        return transitive_runtime_deps
+    return [dep for (index, dep) in enumerate(transitive_runtime_deps) if index not in dropped]
+
+def _runtime_pack_conflicts(packs, transitive_runtime_deps):
+    """Decides, for each assembly the runtime packs and a dependency both ship, which copy the app gets.
+
+    One copy per name, the newest. As in MSBuild, a dependency replaces the
+    pack's copy only when it is newer, and one that sets no version is never
+    newer. Of several dependencies of that name, the newest replaces the others
+    too, so that exactly one copy is published.
+
+    Args:
+        packs: The `DotnetAssemblyRuntimeInfo`s of the runtime packs, at least one.
+        transitive_runtime_deps: The app's `DotnetAssemblyRuntimeInfo`s.
+
+    Returns:
+        A dict keyed by the lower-cased name of every such assembly: the
+        `<name>/<version>` of the dependency whose copy the app loads, or None
+        when it loads the pack's.
+    """
+
+    # Every pack of a runtime release shares the release's version.
+    pack_version = packs[0].version
+    pack_assemblies = {
+        _lib_assembly_name(lib): None
+        for info in packs
+        for lib in info.libs
+    }
+
+    winners = {}
+    newest = {}
+    for dep in transitive_runtime_deps:
+        name = dep.name.lower()
+        if name not in pack_assemblies:
+            continue
+        winners.setdefault(name, None)
+        if nuget_version.is_newer(dep.version, newest.get(name, pack_version)):
+            newest[name] = dep.version
+            winners[name] = "{}/{}".format(dep.name, dep.version)
+
+    return winners
+
+def resolve_runtime_pack_conflicts(packs, transitive_runtime_deps):
+    """Keeps one copy of each assembly that runtime packs and dependencies both ship.
+
+    The copy a self-contained publish ships, by the rule `generate_depsjson`
+    applies: a dependency replaces a pack's copy only when it is newer.
+
+    Args:
+        packs: The `DotnetAssemblyRuntimeInfo`s of the runtime packs.
+        transitive_runtime_deps: The app's `DotnetAssemblyRuntimeInfo`s.
+
+    Returns:
+        A struct of `pack_libs`, the packs' assemblies no dependency replaces,
+        and `dependency_libs`, the dependencies' assemblies no pack or newer
+        dependency replaces.
+    """
+    if not packs:
+        return struct(
+            pack_libs = [],
+            dependency_libs = [lib for dep in transitive_runtime_deps for lib in dep.libs],
+        )
+
+    conflicts = _runtime_pack_conflicts(packs, transitive_runtime_deps)
+
+    return struct(
+        pack_libs = [
+            lib
+            for pack in packs
+            for lib in pack.libs
+            if conflicts.get(_lib_assembly_name(lib)) == None
+        ],
+        dependency_libs = [
+            lib
+            for dep in transitive_runtime_deps
+            if conflicts.get(dep.name.lower(), "{}/{}".format(dep.name, dep.version)) == "{}/{}".format(dep.name, dep.version)
+            for lib in dep.libs
+        ],
+    )
+
+def _depsjson_library(runtime_dep, library_name, use_relative_paths):
+    """The `libraries` entry of a dependency."""
+    if runtime_dep.nuget_info and not use_relative_paths:
+        return {
+            "type": "package",
+            "serviceable": True,
+            "sha512": runtime_dep.nuget_info.sha512,
+            "path": library_name.lower(),
+            # NuGet lower-cases the whole file name, prerelease label included.
+            "hashPath": "{}.{}.nupkg.sha512".format(runtime_dep.name.lower(), runtime_dep.version.lower()),
+        }
+
+    library = {
+        "type": "project",
+        "serviceable": False,
+        "sha512": "",
+    }
+    if use_relative_paths:
+        library["path"] = "./"
+    return library
+
+def _depsjson_target(ctx, runtime_dep, is_self_contained, use_relative_paths, portable):
+    """The `targets` entry of a dependency whose own files the app loads.
+
+    With `use_relative_paths`, files are keyed by their runfiles path rather
+    than by their path inside the application directory.
+    """
+    portable_assets = get_portable_assets(runtime_dep, portable)
+    runtime_asset = _depsjson_runtime_asset(runtime_dep.version)
+
+    target = {"dependencies": runtime_dep.direct_deps_depsjson_fragment}
+
+    target["runtime"] = {
+        to_rlocation_path(ctx, dll) if use_relative_paths else dll.basename: dict(runtime_asset)
+        for dll in (portable_assets.libs if portable_assets else runtime_dep.libs)
+    }
+
+    # A satellite assembly is keyed by its locale folder as well, as MSBuild
+    # writes it: every locale's satellite has the same file name.
+    target["resources"] = {}
+    for resource in runtime_dep.resource_assemblies:
+        locale = _get_resource_assembly_locale(resource)
+        key = to_rlocation_path(ctx, resource) if use_relative_paths else "{}/{}".format(locale, resource.basename)
+        target["resources"][key] = {"locale": locale}
+
+    # A self-contained app lists its native files directly; otherwise they are
+    # per-RID `runtimeTargets`, as in
+    # https://github.com/dotnet/sdk/blob/main/documentation/specs/runtime-configuration-file.md#framework-dependent-deployment-model
+    if is_self_contained:
+        target["native"] = {native_file.basename: {"fileVersion": "0.0.0.0"} for native_file in runtime_dep.native}
+    elif portable_assets:
+        target["runtimeTargets"] = {
+            asset.path: {
+                "rid": asset.rid,
+                "assetType": asset.asset_type,
+            }
+            for asset in portable_assets.runtime_targets
+        }
+    elif not is_from_nuget_package(runtime_dep):
+        # Built in this workspace, so not laid out by RID.
+        target["native"] = {
+            to_rlocation_path(ctx, native_file) if use_relative_paths else native_file.basename: {"fileVersion": "0.0.0.0"}
+            for native_file in runtime_dep.native
+        }
+    else:
+        target["runtimeTargets"] = {
+            runtime_target_path(native_file): {
+                "rid": native_file.dirname.split("/")[-2],
+                "assetType": "runtime" if native_file.dirname.split("/")[-1] == "lib" else "native",
+            }
+            for native_file in runtime_dep.native
+        }
+
+    return target
+
 # For deps.json spec see: https://github.com/dotnet/sdk/blob/main/documentation/specs/runtime-configuration-file.md
 def generate_depsjson(
         ctx,
@@ -942,7 +1339,8 @@ def generate_depsjson(
         target_assembly_runtime_info,
         transitive_runtime_deps,
         runtime_pack_info = None,
-        use_relative_paths = False):
+        use_relative_paths = False,
+        portable = False):
     """Generates a deps.json file.
 
     Args:
@@ -953,194 +1351,319 @@ def generate_depsjson(
         transitive_runtime_deps: List of DotnetAssemblyRuntimeInfo providers which are the transitive runtime dependencies of the target.
         runtime_pack_info: The DotnetRuntimePackInfo of the runtime pack that is used for a self contained publish.
         use_relative_paths: If the paths to the dependencies should be relative to the workspace root.
+        portable: List NuGet packages as a RID-less `dotnet publish` does: RID-agnostic
+            assemblies as `runtime`, every runtime's assets as `runtimeTargets`.
+            Not with `is_self_contained`.
     Returns:
         The deps.json file as a struct.
     """
-    version = "{}/{}".format(tfm_to_semver(target_framework), runtime_pack_info.runtime_identifier) if is_self_contained else "{}".format(tfm_to_semver(target_framework))
+    version = tfm_to_semver(target_framework)
+    if is_self_contained:
+        version += "/" + runtime_pack_info.runtime_identifier
     runtime_target = ".NETCoreApp,Version=v{}".format(version)
 
-    # DLLs that are overidden by the runtime pack due to the runtime pack having a higher version than the user provided dependency.
-    runtime_pack_overrides = []
-
-    # User provided dependencies that provide same DLLs as the runtime pack, but with a higher version.
-    dep_overrides = []
-
+    targets = {}
+    libraries = {}
     base = {
         "runtimeTarget": {
             "name": runtime_target,
             "signature": "",
         },
         "compilationOptions": {},
-        "targets": {
-        },
+        "targets": {runtime_target: targets},
+        "libraries": libraries,
     }
-    base["targets"][runtime_target] = {}
-    base["libraries"] = {}
 
+    transitive_runtime_deps = select_runtime_variants(transitive_runtime_deps)
+
+    pack_conflicts = {}
     if is_self_contained:
-        # We need to filter out the runtime DLLs that are provided by the end user as a normal dependency
-        # We only filter the DLL out if the user provided dependency has a higher version than the runtime pack.
-        # This is the same behavior as in MSBuild. We only need to do this for self-contained binaries.
-        runtime_dlls = [
-            lib.basename.lower().replace(".dll", "")
-            for assembly_runtime_info in runtime_pack_info.assembly_runtime_infos
-            for lib in assembly_runtime_info.libs
-        ]
-        deps = [dep for dep in transitive_runtime_deps if dep.name.lower() in runtime_dlls]
-        for dep in deps:
-            # We can use the first assembly_runtime_info since all assembly_runtime_infos since all assembly_runtime_infos will
-            # have the same version for the same runtime pack.
-            if semver.to_comparable(dep.version) > semver.to_comparable(runtime_pack_info.assembly_runtime_infos[0].version, relaxed = True):
-                dep_overrides.append(dep.name.lower())
-            else:
-                runtime_pack_overrides.append(dep.name.lower())
+        pack_conflicts = _runtime_pack_conflicts(runtime_pack_info.assembly_runtime_infos, transitive_runtime_deps)
 
         for assembly_runtime_info in runtime_pack_info.assembly_runtime_infos:
             runtime_pack_name = "runtimepack.{}/{}".format(assembly_runtime_info.name, assembly_runtime_info.version)
-            base["libraries"][runtime_pack_name] = {
+            libraries[runtime_pack_name] = {
                 "type": "runtimepack",
                 "serviceable": False,
                 "sha512": "",
             }
-            base["targets"][runtime_target][runtime_pack_name] = {
-                "runtime": {dll.basename: {} for dll in assembly_runtime_info.libs if dll.basename.lower().replace(".dll", "") not in dep_overrides},
+            targets[runtime_pack_name] = {
+                "runtime": {dll.basename: {} for dll in assembly_runtime_info.libs if pack_conflicts.get(_lib_assembly_name(dll)) == None},
                 "native": {native_file.basename: {} for native_file in assembly_runtime_info.native},
             }
 
-        base["runtimes"] = {rid: RUNTIME_GRAPH[rid] for rid, supported_rids in RUNTIME_GRAPH.items() if runtime_pack_info.runtime_identifier in supported_rids or runtime_pack_info.runtime_identifier == rid}
+        rid = runtime_pack_info.runtime_identifier
+        base["runtimes"] = {
+            graph_rid: compatible_rids
+            for graph_rid, compatible_rids in RUNTIME_GRAPH.items()
+            if rid == graph_rid or rid in compatible_rids
+        }
 
     for runtime_dep in [target_assembly_runtime_info] + transitive_runtime_deps:
         library_name = "{}/{}".format(runtime_dep.name, runtime_dep.version)
 
-        # We need to make sure that we do not include multiple versions of the same first party dll
-        # in the deps.json. Using the default ordering of depsets we can be sure that the first instance
-        # of a package is the one that is most compatible with the rest of the tree since our transitions
-        # make it so that you can't depend on incompatible packages
-        if library_name in base["libraries"]:
+        # Two targets can build the same assembly. Only the first is listed; a
+        # publish fails on the pair.
+        if library_name in libraries:
             continue
 
-        library_fragment = {
-            "type": "project",
-            "serviceable": False,
-            "sha512": "",
-        }
-        if use_relative_paths:
-            library_fragment["path"] = "./"
-
-        if runtime_dep.nuget_info and not use_relative_paths:
-            library_fragment["type"] = "package"
-            library_fragment["serviceable"] = True
-            library_fragment["sha512"] = runtime_dep.nuget_info.sha512
-            library_fragment["path"] = library_name.lower()
-            library_fragment["hashPath"] = "{}.{}.nupkg.sha512".format(runtime_dep.name.lower(), runtime_dep.version)
-
-        target_fragment = {
-            "dependencies": runtime_dep.direct_deps_depsjson_fragment,
-        }
-
-        # Do not add the `runtime` and `native` sections if the runtime pack overrides the dependency.
-        if runtime_dep.name.lower() not in runtime_pack_overrides:
-            target_fragment["runtime"] = {(dll.basename if not use_relative_paths else to_rlocation_path(ctx, dll)): {
-                "assemblyVersion": runtime_dep.version + ".0",
-            } for dll in runtime_dep.libs}
-
-            target_fragment["resources"] = {(resource_assembly.basename if not use_relative_paths else to_rlocation_path(ctx, resource_assembly)): {
-                "locale": _get_resource_assembly_locale(resource_assembly),
-            } for resource_assembly in runtime_dep.resource_assemblies}
-
-            # Handling of runtime files
-            # If the publish is self-contained we put the native files in the `native` section of the target fragment
-            # Otherwise we followe the conventions mentioned here: https://github.com/dotnet/sdk/blob/main/documentation/specs/runtime-configuration-file.md#framework-dependent-deployment-model
-            if is_self_contained:
-                target_fragment["native"] = {native_file.basename: {"fileVersion": "0.0.0.0"} for native_file in runtime_dep.native}
-            elif not is_from_nuget_package(runtime_dep):
-                # For non self-contained binaries that are not from a NuGet package, assume we built
-                # them and point to their relative location within the execroot.
-                target_fragment["native"] = {(native_file.basename if not use_relative_paths else to_rlocation_path(ctx, native_file)): {"fileVersion": "0.0.0.0"} for native_file in runtime_dep.native}
-            else:
-                target_fragment["runtimeTargets"] = {
-                    runtime_target_path(native_file): {
-                        "rid": native_file.dirname.split("/")[-2],
-                        "assetType": "runtime" if native_file.dirname.split("/")[-1] == "lib" else "native",
-                    }
-                    for native_file in runtime_dep.native
-                }
-
-        base["libraries"][library_name] = library_fragment
-        base["targets"][runtime_target][library_name] = target_fragment
+        libraries[library_name] = _depsjson_library(runtime_dep, library_name, use_relative_paths)
+        name = runtime_dep.name.lower()
+        if name in pack_conflicts and pack_conflicts[name] != library_name:
+            # The app loads the runtime pack's copy, or a newer dependency's.
+            targets[library_name] = {"dependencies": runtime_dep.direct_deps_depsjson_fragment}
+        else:
+            targets[library_name] = _depsjson_target(ctx, runtime_dep, is_self_contained, use_relative_paths, portable)
 
     return base
 
+def shared_framework_version(target_framework, runtime_version):
+    """The version of the shared frameworks a framework-dependent app asks for.
+
+    That is the release's first, `x.0.0`, which the host rolls forward from. A
+    preview of the release sorts before it, though, and so could never satisfy
+    it: an app built for the release a preview SDK ships asks for that preview
+    instead, as it does under the SDK. Since .NET 10 every shared framework of
+    a release shares its version.
+
+    Args:
+        target_framework: The framework the app is built for.
+        runtime_version: The version of the runtime the SDK ships.
+
+    Returns:
+        The version.
+    """
+    version = tfm_to_semver(target_framework)
+
+    return runtime_version if runtime_version.startswith(version + "-") else version
+
+def target_platform(tfm):
+    """The platform for the `TargetPlatform` and `SupportedOSPlatform` assembly attributes.
+
+    Args:
+        tfm: The target framework moniker.
+
+    Returns:
+        `Windows7.0` for a Windows specific framework, None otherwise.
+    """
+    if framework_platform(tfm) != WINDOWS_PLATFORM or not is_core_framework(tfm) or tfm_version(tfm) < [5]:
+        return None
+
+    return "{}{}".format(WINDOWS_PLATFORM.capitalize(), WINDOWS_PLATFORM_VERSION)
+
+def applicable_frameworks(tfm, frameworks):
+    """The shared frameworks that apply to the target framework.
+
+    Windows Forms and WPF are ignored on .NET Standard and .NET Framework, so
+    that a library can also target those.
+
+    Args:
+        tfm: The target framework.
+        frameworks: The shared frameworks, as `resolve_framework_references` returns them.
+
+    Returns:
+        The shared frameworks that apply.
+    """
+    if is_core_framework(tfm):
+        return frameworks
+
+    return {framework: profiles for (framework, profiles) in frameworks.items() if framework not in WINDOWS_ONLY_FRAMEWORKS}
+
+def check_windows_frameworks(label, tfm, frameworks, transitively = False):
+    """Fails if Windows Forms or WPF are used without a Windows specific framework, like NETSDK1136.
+
+    Args:
+        label: The label of the target, for the message.
+        tfm: The target framework it is built for.
+        frameworks: The shared frameworks it references or runs on.
+        transitively: Whether `frameworks` includes those of its dependencies.
+    """
+    if not is_core_framework(tfm) or tfm_version(tfm) < [5] or framework_platform(tfm) == WINDOWS_PLATFORM:
+        return
+
+    windows_only = [framework for framework in frameworks if framework in WINDOWS_ONLY_FRAMEWORKS]
+    if windows_only:
+        fail("{}: {} {}, which needs a Windows specific target framework: use {}-{} rather than {}, as the SDK does for Windows Forms and WPF (NETSDK1136).".format(
+            label,
+            "depends on something that runs on" if transitively else "references",
+            ", ".join(windows_only),
+            base_framework(tfm),
+            WINDOWS_PLATFORM,
+            tfm,
+        ))
+
+_FRAMEWORK_REFERENCES_BY_LOWER_NAME = {name.lower(): value for (name, value) in FRAMEWORK_REFERENCES.items()}
+
+def runtime_frameworks(assembly_runtime_info, transitive_runtime_deps):
+    """The shared frameworks an application runs on, beyond Microsoft.NETCore.App.
+
+    These are the framework references of every assembly it carries. Unknown
+    references, which only NuGet packages can make, are ignored.
+
+    Args:
+        assembly_runtime_info: The application's own DotnetAssemblyRuntimeInfo.
+        transitive_runtime_deps: The DotnetAssemblyRuntimeInfo of everything it carries.
+
+    Returns:
+        A list of shared framework names, in the order their packs are listed.
+    """
+    frameworks = {}
+    for info in [assembly_runtime_info] + transitive_runtime_deps:
+        for reference in getattr(info, "framework_references", None) or []:
+            # NuGet compares framework reference names case-insensitively.
+            known = _FRAMEWORK_REFERENCES_BY_LOWER_NAME.get(reference.lower())
+            if known:
+                frameworks[known[0]] = None
+
+    return [framework for framework in SHARED_FRAMEWORKS if framework in frameworks]
+
+def shared_framework_of_runtime_pack(pack_id):
+    """The shared framework a runtime pack carries.
+
+    Microsoft.NETCore.App for Microsoft.NETCore.App.Runtime.win-x64 and for
+    Microsoft.NETCore.App.Runtime.Mono.browser-wasm.
+
+    Args:
+        pack_id: The id of the runtime pack.
+
+    Returns:
+        The name of the shared framework.
+    """
+    return pack_id.partition(".Runtime.")[0]
+
 # For runtimeconfig.json spec see https://github.com/dotnet/sdk/blob/main/documentation/specs/runtime-configuration-file.md
-def generate_runtimeconfig(target_framework, project_sdk, is_self_contained, roll_forward_behavior, runtime_pack_info = None):
+def generate_runtimeconfig(target_framework, frameworks, is_self_contained, roll_forward_behavior, runtime_pack_info = None, framework_version = None):
     """Generates a runtimeconfig.json file.
 
     Args:
         target_framework: The target framework moniker for the target being built.
-        project_sdk: The project SDK that is being used
+        frameworks: The shared frameworks the application runs on beyond
+            Microsoft.NETCore.App, from `runtime_frameworks`.
         is_self_contained: If the target is a self-contained publish.
         roll_forward_behavior: The roll forward behavior to use.
         runtime_pack_info: The DotnetRuntimePackInfo of the runtime pack that is used for a self contained publish.
+        framework_version: The version of the shared frameworks to ask for when
+            not self-contained, from `shared_framework_version`.
     Returns:
         The runtimeconfig.json file as a struct.
     """
 
     base = {
         "runtimeOptions": {
-            "tfm": target_framework,
+            # `net8.0` for `net8.0-windows`, as the SDK writes it.
+            "tfm": base_framework(target_framework),
             "rollForward": roll_forward_behavior,
         },
     }
 
     if is_self_contained:
-        frameworks = []
-        for assembly_runtime_info in runtime_pack_info.assembly_runtime_infos:
-            frameworks.append({"name": assembly_runtime_info.name, "version": assembly_runtime_info.version})
-        base["runtimeOptions"]["includedFrameworks"] = frameworks
-    else:
-        runtime_version = tfm_to_semver(target_framework)
-        frameworks = [
-            {"name": "Microsoft.NETCore.App", "version": runtime_version},
+        # Named as the host knows them: `Microsoft.NETCore.App`, not the runtime pack.
+        base["runtimeOptions"]["includedFrameworks"] = [
+            {"name": shared_framework_of_runtime_pack(assembly_runtime_info.name), "version": assembly_runtime_info.version}
+            for assembly_runtime_info in runtime_pack_info.assembly_runtime_infos
         ]
-        if normalize_project_sdk(project_sdk) == WEB_SDK:
-            frameworks.append({"name": "Microsoft.AspNetCore.App", "version": runtime_version})
-
-        base["runtimeOptions"]["frameworks"] = frameworks
+    else:
+        base["runtimeOptions"]["frameworks"] = [
+            {"name": framework, "version": framework_version}
+            for framework in [NETCORE_FRAMEWORK] + frameworks
+        ]
     return base
 
 def to_rlocation_path(ctx, file):
-    """The rlocation path for a `File`
-
-    This produces the same value as the `rlocationpath` predefined source/output path variable.
-
-    From https://bazel.build/reference/be/make-variables#predefined_genrule_variables:
-
-    > `rlocationpath`: The path a built binary can pass to the `Rlocation` function of a runfiles
-    > library to find a dependency at runtime, either in the runfiles directory (if available)
-    > or using the runfiles manifest.
-
-    > This is similar to root path (a.k.a. [short_path](https://bazel.build/rules/lib/File#short_path))
-    > in that it does not contain configuration prefixes, but differs in that it always starts with the
-    > name of the repository.
-
-    > The rlocation path of a `File` in an external repository repo will start with `repo/`, followed by the
-    > repository-relative path.
-
-    > Passing this path to a binary and resolving it to a file system path using the runfiles libraries
-    > is the preferred approach to find dependencies at runtime. Compared to root path, it has the
-    > advantage that it works on all platforms and even if the runfiles directory is not available.
+    """The path of `file` under the runfiles root, as the `rlocationpath` make variable gives it.
 
     Args:
-        ctx: starlark rule execution context
-        file: a `File` object
+        ctx: The rule context.
+        file: The `File`.
 
     Returns:
-        The rlocationpath for the `File`
+        The path, which starts with the name of the file's repository.
     """
     if file.short_path.startswith("../"):
         return file.short_path[3:]
     else:
         return ctx.workspace_name + "/" + file.short_path
+
+def package_relative_path(file, label):
+    """The path of `file` relative to `label`'s package, as MSBuild's is to the project.
+
+    Args:
+        file: A `File`, or anything with its `short_path` and `basename`.
+        label: The label whose package the path is relative to.
+
+    Returns:
+        The relative path, or the file name for a file outside the package, as
+        MSBuild falls back to.
+    """
+
+    # A file of another repository has a `short_path` of `../<repo>/<path>`.
+    prefix = "../%s/" % label.repo_name if label.repo_name else ""
+    if label.package:
+        prefix += label.package + "/"
+
+    path = file.short_path[len(prefix):]
+    if not file.short_path.startswith(prefix) or path.startswith("../"):
+        return file.basename
+
+    return path
+
+def _batch_path(path):
+    """`path` as it has to appear between double quotes in a batch file."""
+
+    # cmd.exe expands `%` even inside quotes.
+    return path.replace("/", "\\").replace("%", "%%")
+
+def _copy_files_to_dir(actions, is_windows, file_mappings, out_dir, script_name, executables = []):
+    """Copies files into `out_dir` using a single generated script.
+
+    Args:
+        actions: The actions object
+        is_windows: If the OS is Windows
+        file_mappings: A list of `(src_File, rel_path)` tuples. Each `src_File` is copied to
+            `out_dir/rel_path`.
+        out_dir: The directory to copy the files to
+        script_name: Base name for the generated copy script; must be unique within the target.
+        executables: Basenames to mark executable on Unix.
+
+    Returns:
+        A list of `struct(file, dest, src)` in the same order as `file_mappings`, where `file` is
+        the copied `File`, `dest` is its `rel_path` relative to `out_dir` and `src` is the `File`
+        it was copied from.
+    """
+    script_body = ["@echo off"] if is_windows else ["#! /usr/bin/env bash", "set -eou pipefail"]
+
+    inputs = []
+    outputs = []
+    for src, rel in file_mappings:
+        dst = actions.declare_file("%s/%s" % (out_dir, rel))
+        inputs.append(src)
+        outputs.append(struct(file = dst, dest = rel, src = src))
+        if is_windows:
+            # A batch file carries on past a failed command, hence `|| exit /b 1`.
+            script_body.append("if not exist \"{dir}\" @mkdir \"{dir}\" >NUL || exit /b 1".format(dir = _batch_path(dst.dirname)))
+            script_body.append("@copy /Y \"{src}\" \"{dst}\" >NUL || exit /b 1".format(src = _batch_path(src.path), dst = _batch_path(dst.path)))
+        else:
+            script_body.append("mkdir -p {dir} && cp -f {src} {dst}".format(dir = shell.quote(dst.dirname), src = shell.quote(src.path), dst = shell.quote(dst.path)))
+
+            if src.basename in executables:
+                script_body.append("chmod +x {dst}".format(dst = shell.quote(dst.path)))
+
+    if len(outputs) > 0:
+        copy_script = actions.declare_file(script_name + (".bat" if is_windows else ".sh"))
+        actions.write(
+            output = copy_script,
+            content = "\r\n".join(script_body) if is_windows else "\n".join(script_body),
+            is_executable = True,
+        )
+        actions.run(
+            mnemonic = "DotnetCopyFiles",
+            progress_message = "Copying %d file(s) into %s" % (len(outputs), out_dir),
+            outputs = [entry.file for entry in outputs],
+            inputs = depset(inputs),
+            executable = copy_script,
+            tools = [copy_script],
+        )
+    return outputs
 
 def copy_files_to_dir(target_name, actions, is_windows, files, out_dir, executables = []):
     """Copies files to a specific location.
@@ -1158,102 +1681,178 @@ def copy_files_to_dir(target_name, actions, is_windows, files, out_dir, executab
     Returns:
         A list of the copied files in the out_dir
     """
+    outputs = _copy_files_to_dir(
+        actions,
+        is_windows,
+        [(f, f.basename) for f in files],
+        out_dir,
+        target_name + ".copy",
+        executables = executables,
+    )
+    return [entry.file for entry in outputs]
 
-    script_body = ["@echo off"] if is_windows else ["#! /usr/bin/env bash", "set -eou pipefail"]
+def copy_appsettings_to_dir(target_name, actions, is_windows, appsetting_files, out_dir):
+    """Stages appsettings files next to the assembly, flattened to their basename.
 
-    inputs = []
-    outputs = []
-    for src in files:
-        dst = actions.declare_file("%s/%s" % (out_dir, src.basename))
-        inputs.append(src)
-        outputs.append(dst)
-        if is_windows:
-            script_body.append("if not exist \"{dir}\" @mkdir \"{dir}\" >NUL".format(dir = dst.dirname.replace("/", "\\")))
-            script_body.append("@copy /Y \"{src}\" \"{dst}\" >NUL".format(src = src.path.replace("/", "\\"), dst = dst.path.replace("/", "\\")))
-        else:
-            script_body.append("mkdir -p {dir} && cp -f {src} {dst}".format(dir = shell.quote(dst.dirname), src = shell.quote(src.path), dst = shell.quote(dst.path)))
+    Args:
+        target_name: The name of the executing target.
+        actions: The actions object.
+        is_windows: If the OS is Windows.
+        appsetting_files: The appsettings `File`s to stage.
+        out_dir: The assembly output directory to stage into.
 
-            if src.basename in executables:
-                script_body.append("chmod +x {dst}".format(dst = shell.quote(dst.path)))
+    Returns:
+        A list of the staged `File`s.
+    """
+    return copy_files_to_dir(target_name + ".appsettings", actions, is_windows, appsetting_files, out_dir)
 
-    if len(outputs) > 0:
-        copy_script = actions.declare_file(target_name + ".copy.bat" if is_windows else target_name + ".copy.sh")
-        actions.write(
-            output = copy_script,
-            content = "\r\n".join(script_body) if is_windows else "\n".join(script_body),
-            is_executable = True,
-        )
-        actions.run(
-            mnemonic = "DotnetCopyFiles",
-            progress_message = "Copying %d file(s) into %s" % (len(outputs), out_dir),
-            outputs = outputs,
-            inputs = depset(inputs),
-            executable = copy_script,
-            tools = [copy_script],
-        )
-    return outputs
+def copy_content_to_dir(target_name, actions, is_windows, content_file_mappings, out_dir):
+    """Stages content files next to the assembly at their mapped destination paths.
 
-_RESOURCE_TEMPLATE_CSHARP = "/resource:%s"
-_RESOURCE_TEMPLATE_FSHARP = "--resource:%s"
+    Args:
+        target_name: The name of the executing target.
+        actions: The actions object.
+        is_windows: If the OS is Windows.
+        content_file_mappings: A list of `struct(src = File, dest = string)`; each `src` is staged
+            at `dest` relative to `out_dir`.
+        out_dir: The assembly output directory to stage into.
+
+    Returns:
+        A list of `struct(file, dest, src)`, where `file` is the staged `File`, `dest` is its path
+        relative to `out_dir` and `src` is the `File` it was staged from.
+    """
+    return _copy_files_to_dir(
+        actions,
+        is_windows,
+        [(m.src, m.dest) for m in content_file_mappings],
+        out_dir,
+        target_name + ".content.copy",
+    )
+
+def collect_transitive_content_files(label, assembly_info, transitive_runtime_deps, reserved = []):
+    """Collects the content files a target inherits from its dependencies.
+
+    Every content file lands at its `dest` next to the consuming assembly, so two
+    different files cannot share one. The consuming target's own `content_files`
+    take precedence: a dependency's file at the same `dest` is left out, so an
+    app or test can replace a default that a library ships. That is what MSBuild
+    does on build (`CopyConflictingTransitiveContent=false`).
+
+    Any other clash fails the build and names both sides, rather than letting
+    whichever dependency comes first win. That covers two dependencies, and a
+    dependency and a path the target writes itself. A library's own
+    `content_files` do not hide its dependencies' files from its dependents,
+    because MSBuild's don't either: the transitive project reference still brings
+    them in. The same source file reaching the same `dest` through several
+    libraries is not a clash.
+
+    Args:
+        label: The `Label` of the consuming target, for error messages.
+        assembly_info: The consuming target's `DotnetAssemblyRuntimeInfo`.
+        transitive_runtime_deps: The `DotnetAssemblyRuntimeInfo`s of its transitive dependencies.
+        reserved: Paths, relative to the output directory, that the consuming
+            target writes itself (its assembly, its appsettings files, ...).
+
+    Returns:
+        The dependencies' content files as a list of `struct(file, dest, src)`,
+        without the ones `assembly_info` stages itself.
+    """
+
+    # The target's own content files replace a dependency's at the same path.
+    overridden = {entry.dest: True for entry in assembly_info.content_files}
+
+    # dest -> (source File or None, who put it there)
+    claimed = {path: (None, "an output of %s itself" % label) for path in reserved}
+
+    inherited = []
+    for dep in transitive_runtime_deps:
+        for entry in dep.content_files:
+            if entry.dest in overridden:
+                continue
+            if entry.dest not in claimed:
+                claimed[entry.dest] = (entry.src, "the `content_files` of its dependency `%s`" % dep.name)
+                inherited.append(entry)
+                continue
+
+            (src, owner) = claimed[entry.dest]
+            if src != entry.src:
+                fail(("%s: the content file %s of its dependency `%s` would be staged at %r, " +
+                      "but that path is already taken by %s%s. Give one of them another " +
+                      "destination, for example with `dotnet_content_files`%s.") % (
+                    label,
+                    entry.src.short_path,
+                    dep.name,
+                    entry.dest,
+                    owner,
+                    " (%s)" % src.short_path if src else "",
+                    "" if src == None else (", or list the file %s should have at %r in its own `content_files`" % (label, entry.dest)),
+                ))
+
+    return inherited
+
+def _resource_arg_template(language):
+    """The Args format of a resource argument, with a `%s` where the file's path goes."""
+    if language == "csharp":
+        return "/resource:\"%s\""
+    if language == "fsharp":
+        return "--resource:%s"
+    fail("Unsupported language: {}".format(language))
+
+def _quote_resource_name(name, language):
+    # `%` is the escape character in an Args format string. csc splits response
+    # file lines on whitespace, so its names are quoted like its paths.
+    name = name.replace("%", "%%")
+    return "\"" + name + "\"" if language == "csharp" else name
+
+def embedded_resource_name(file, target_label, out_dll):
+    """The manifest name a resource file is embedded under, as MSBuild names it.
+
+    `<assembly name>.<path>`, where `<path>` is the file's path relative to the
+    target's package directory with `/` replaced by `.`; a subpackage's file
+    counts. A file outside that directory keeps only its basename.
+
+    Args:
+        file: (File) The file to embed.
+        target_label: (Label) The label of the target embedding the resource.
+        out_dll: (str) Basename of the output assembly, if there is one.
+
+    Returns:
+        The name, or None when there is no `.dll` or `.exe` to name it after.
+    """
+    if out_dll == None or not (out_dll.endswith(".dll") or out_dll.endswith(".exe")):
+        return None
+
+    return "{}.{}".format(out_dll[:-len(".dll")], package_relative_path(file, target_label).replace("/", "."))
 
 def add_resource_args(args, resources, target_label, out_dll, language):
-    """Adds one resource argument per file to `args`.
+    """Adds one resource argument per file to `args`, named by `embedded_resource_name`.
 
     Args:
         args: The Args object for the compilation action.
         resources: The resource files to embed.
         target_label: (Label) The label embedding the resources.
-        out_dll: (str) Basename of the output dll, or None for a ref-only compile.
+        out_dll: (str) Basename of the output assembly, or None for a ref-only compile.
         language: "csharp" or "fsharp".
     """
+    template = _resource_arg_template(language)
     for resource in resources:
-        args.add(resource, format = _resource_arg_format(resource, target_label, out_dll, language))
+        name = embedded_resource_name(resource, target_label, out_dll)
+        if name == None:
+            args.add(resource, format = template)
+        else:
+            # The name goes in the format rather than the path, so the path is
+            # still a `File` that `--experimental_output_paths=strip` can rewrite.
+            args.add(resource, format = template + "," + _quote_resource_name(name, language))
 
-def _resource_arg_format(file, target_label, out_dll, language):
-    """The Args format string that turns a resource file into a compiler argument.
-
-    A format rather than a finished string, so the file is still added to `args`
-    as a `File` and `--experimental_output_paths=strip` can rewrite its path.
+def add_resx_resource_args(args, resx_resources, language):
+    """Adds one resource argument per compiled `.resx` resource to `args`.
 
     Args:
-        file: (File) The file to embed.
-        target_label: (Label) The label of the target that is embedding the resource.
-        out_dll: (str) The output dll file, if one exists.
-        language: (str) The language of the target that is embedding the resource. Possible values are "csharp" or "fsharp".
-
-    Returns:
-        A format string with a single `%s` where the file's path goes.
+        args: The Args object for the compilation action.
+        resx_resources: List of `(File, str)` pairs of a compiled `.resources` file and
+            its manifest resource name.
+        language: (str) The language of the target that is embedding the resource ("csharp" or "fsharp").
     """
-    if language == "csharp":
-        base_resource_fmt = _RESOURCE_TEMPLATE_CSHARP
-    elif language == "fsharp":
-        base_resource_fmt = _RESOURCE_TEMPLATE_FSHARP
-    else:
-        fail("Unsupported language: {}".format(language))
-
-    # We can only determine the embedded resource's name if we have a DLL to embed it in.
-    if out_dll == None or not out_dll.endswith(".dll"):
-        return base_resource_fmt
-
-    # When the file is not within a project directory, MSBuild falls back to
-    # the basename of the file.
-    simple_resource_name = "{}.{}".format(out_dll[:-4], file.basename)
-
-    if file.owner != None and file.owner.repo_name != target_label.repo_name:
-        # Fallback to the basename if the file comes from a different repository.
-        resource_name = simple_resource_name
-    elif not file.short_path.startswith(target_label.package):
-        # Fallback to the basename if the file is not in the target's package, because
-        # the path will not be normalized.
-        resource_name = simple_resource_name
-    else:
-        # Packages/Foo.Bar/BUILD.bazel importing Packages/Foo.Bar/a/b/c.txt -> a/b/c.txt
-        relative_path = file.short_path[len(target_label.package) + 1:]
-
-        # Foo.Bar.dll and a/b/c.txt -> Foo.Bar.a.b.c.txt
-        parts = relative_path.split("/")
-        resource_name = "{}.{}".format(out_dll[:-4], ".".join(parts))
-
-    # `%` is the escape character in an Args format string, so a resource whose
-    # name contains one has to double it to come out literal.
-    return base_resource_fmt + "," + resource_name.replace("%", "%%")
+    template = _resource_arg_template(language)
+    for (resource_file, manifest_name) in resx_resources:
+        args.add(resource_file, format = template + "," + _quote_resource_name(manifest_name, language))

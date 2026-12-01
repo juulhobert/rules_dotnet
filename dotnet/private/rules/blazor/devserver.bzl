@@ -113,7 +113,7 @@ be deployed:
 publish_binary(
     name = "publish",
     binary = ":app",
-    target_framework = "net10.0",
+    target_framework = "net11.0",
     wasm = True,
 )
 
@@ -127,9 +127,9 @@ blazor_devserver(
 `--urls` to change the address.""",
     executable = True,
     attrs = dict(DEVSERVER_ATTRS, app = attr.label(
-        doc = "The application to serve.",
+        doc = "The application to serve: a `publish_binary` with `wasm = True`, or a binary with `project_sdk = \"blazorwasm\"`.",
         providers = [BlazorWasmSiteInfo],
         mandatory = True,
     )),
-    toolchains = ["//dotnet:toolchain_type"],
+    toolchains = ["//dotnet/toolchain:toolchain_type"],
 )

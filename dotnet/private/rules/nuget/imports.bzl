@@ -2,6 +2,7 @@
 Rules for importing assemblies for .NET frameworks.
 """
 
+load("@bazel_skylib//lib:dicts.bzl", "dicts")
 load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
 load(
     "//dotnet/private:common.bzl",
@@ -9,14 +10,34 @@ load(
     "collect_transitive_runfiles",
     "get_toolchain",
 )
-load("//dotnet/private:providers.bzl", "DotnetAssemblyCompileInfo", "DotnetAssemblyRuntimeInfo", "NuGetInfo")
+load(
+    "//dotnet/private:providers.bzl",
+    "DotnetAssemblyCompileInfo",
+    "DotnetAssemblyRuntimeInfo",
+    "NuGetInfo",
+    "NuGetPortableAssetsInfo",
+)
 load(
     "//dotnet/private/rules/common:static_web_assets.bzl",
     "PACKAGE_CONTENT_ROOT",
     "collect_static_web_assets",
 )
+load(
+    "//dotnet/private/rules/nuget:roslyn_analyzers.bzl",
+    "select_roslyn_analyzers",
+)
+load(
+    "//dotnet/private/rules/ready_to_run:ready_to_run.bzl",
+    "READY_TO_RUN_ATTRS",
+    "compile_ready_to_run_images",
+    "get_ready_to_run_tools",
+)
+load("//dotnet/private/transitions:native_transition.bzl", "native_transition")
 
 def _import_library(ctx):
+    toolchain = get_toolchain(ctx)
+    sdk_version = toolchain.dotnetinfo.sdk_version
+
     (
         _irefs,
         prefs,
@@ -27,19 +48,24 @@ def _import_library(ctx):
         _compile_data,
         _framework_files,
         _exports,
+        transitive_internals,
     ) = collect_compile_info(
         ctx.label.name,
         ctx.attr.deps,
         None,
         [],
-        get_toolchain(ctx).strict_deps[BuildSettingInfo].value,
+        toolchain.strict_deps[BuildSettingInfo].value,
     )
 
     nuget_info = NuGetInfo(
         targeting_pack_overrides = ctx.attr.targeting_pack_overrides,
         framework_list = ctx.attr.framework_list,
+        framework_list_file_versions = ctx.attr.framework_list_file_versions,
+        framework_list_profiles = ctx.attr.framework_list_profiles,
+        framework_list_analyzer_profiles = ctx.attr.framework_list_analyzer_profiles,
         sha512 = ctx.attr.sha512,
         nupkg = ctx.file.nupkg,
+        portable_assets = ctx.attr.portable_assets[NuGetPortableAssetsInfo] if ctx.attr.portable_assets else None,
     )
 
     dotnet_assembly_compile_info = DotnetAssemblyCompileInfo(
@@ -50,19 +76,22 @@ def _import_library(ctx):
         refs = ctx.files.refs,
         irefs = ctx.files.refs,
         analyzers = ctx.files.analyzers,
-        analyzers_csharp = ctx.files.analyzers_csharp,
-        analyzers_fsharp = ctx.files.analyzers_fsharp,
-        analyzers_vb = ctx.files.analyzers_vb,
+        analyzers_csharp = select_roslyn_analyzers(ctx.files.analyzers_csharp, sdk_version),
+        analyzers_fsharp = select_roslyn_analyzers(ctx.files.analyzers_fsharp, sdk_version),
+        analyzers_vb = select_roslyn_analyzers(ctx.files.analyzers_vb, sdk_version),
         compile_data = ctx.files.typeproviders,
         exports = [],
         transitive_compile_data = depset([]),
         transitive_refs = prefs,
+        transitive_internals = transitive_internals,
         transitive_analyzers = analyzers,
         transitive_analyzers_csharp = analyzers_csharp,
         transitive_analyzers_fsharp = analyzers_fsharp,
         transitive_analyzers_vb = analyzers_vb,
         internals_visible_to = [],
     )
+
+    runtime_deps = depset([dep[DotnetAssemblyRuntimeInfo] for dep in ctx.attr.deps], transitive = [dep[DotnetAssemblyRuntimeInfo].deps for dep in ctx.attr.deps])
 
     dotnet_assembly_runtime_info = DotnetAssemblyRuntimeInfo(
         name = ctx.attr.library_name,
@@ -74,9 +103,12 @@ def _import_library(ctx):
         xml_docs = [],
         native = ctx.files.native,
         data = ctx.files.data,
+        content_files = [],
         nuget_info = nuget_info,
-        deps = depset([dep[DotnetAssemblyRuntimeInfo] for dep in ctx.attr.deps], transitive = [dep[DotnetAssemblyRuntimeInfo].deps for dep in ctx.attr.deps]),
+        framework_references = ctx.attr.framework_references,
+        deps = runtime_deps,
         direct_deps_depsjson_fragment = {dep[DotnetAssemblyRuntimeInfo].name: dep[DotnetAssemblyRuntimeInfo].version for dep in ctx.attr.deps},
+        ready_to_run = compile_ready_to_run_images(ctx.actions, get_ready_to_run_tools(ctx), ctx.label, ctx.files.libs, runtime_deps, ctx.attr.framework_references),
     )
 
     return [
@@ -86,7 +118,8 @@ def _import_library(ctx):
         dotnet_assembly_compile_info,
         dotnet_assembly_runtime_info,
         # A packed Razor class library serves its files from
-        # `_content/<package id>`, the same base path a library target uses.
+        # `_content/<package id>`, the same base path a library target uses,
+        # unless its manifest says otherwise.
         collect_static_web_assets(
             label = ctx.label,
             assembly_name = ctx.attr.library_name,
@@ -94,23 +127,28 @@ def _import_library(ctx):
             deps = ctx.attr.deps,
             is_application = False,
             content_root = PACKAGE_CONTENT_ROOT,
+            declared_base_path = ctx.attr.static_web_assets_base_path,
         ),
         nuget_info,
     ]
 
 import_library = rule(
     _import_library,
-    doc = "Creates a target for a static DLL for a specific target framework",
-    attrs = {
+    doc = """Imports prebuilt assemblies, such as the contents of a NuGet package, as a dependency of .NET targets.
+
+`nuget_repo` and the `paket` module extension declare one per package; the
+file groups are expected to already be resolved for the target framework and
+runtime identifier being built.""",
+    attrs = dicts.add(READY_TO_RUN_ATTRS, {
         "library_name": attr.string(
-            doc = "The name of the library",
+            doc = "The package id. Names the library in the `deps.json` of a binary that depends on it.",
             mandatory = True,
         ),
         "version": attr.string(
-            doc = "The version of the library",
+            doc = "The package version.",
         ),
         "typeproviders": attr.label_list(
-            doc = """The designer assemblies of any F# type providers the package ships.""",
+            doc = "The design time assemblies of any F# type providers the package ships.",
             allow_files = True,
             allow_empty = True,
             default = [],
@@ -121,72 +159,110 @@ import_library = rule(
             allow_empty = True,
             default = [],
         ),
+        "static_web_assets_base_path": attr.string(
+            doc = """Where `static_web_assets` are served from, as the package's manifest declares it.
+
+`/` is the root, which is where .NET 11 serves a framework's own scripts from.
+Empty for `_content/<library_name>`, MSBuild's default.""",
+        ),
         "libs": attr.label_list(
-            doc = "Static runtime DLLs",
+            doc = "The assemblies a binary that depends on this import loads at run time.",
             allow_files = True,  # [".dll"] currently does not work with empty file groups
             allow_empty = True,
         ),
         "native": attr.label_list(
-            doc = "Native runtime DLLs",
+            doc = "The native libraries a binary that depends on this import loads at run time.",
             allow_files = True,  # [".dll"] currently does not work with empty file groups
             allow_empty = True,
+            cfg = native_transition,
         ),
         "analyzers": attr.label_list(
-            doc = "Static analyzer DLLs",
+            doc = "Analyzers and source generators for every language.",
             allow_files = True,  # [".dll"] currently does not work with empty file groups
             allow_empty = True,
         ),
         "analyzers_csharp": attr.label_list(
-            doc = "Static C# analyzer DLLs",
+            doc = "Analyzers and source generators for C# only.",
             allow_files = True,  # [".dll"] currently does not work with empty file groups
             allow_empty = True,
         ),
         "analyzers_fsharp": attr.label_list(
-            doc = "Static F# analyzer DLLs",
+            doc = "Analyzers for F# only.",
             allow_files = True,  # [".dll"] currently does not work with empty file groups
             allow_empty = True,
         ),
         "analyzers_vb": attr.label_list(
-            doc = "Static VB analyzer DLLs",
+            doc = "Analyzers and source generators for Visual Basic only.",
             allow_files = True,  # [".dll"] currently does not work with empty file groups
             allow_empty = True,
         ),
         "refs": attr.label_list(
-            doc = "Compile time DLLs",
+            doc = "The assemblies the compiler references.",
             allow_files = True,  # [".dll"] currently does not work with empty file groups
             allow_empty = True,
         ),
         "resource_assemblies": attr.label_list(
-            doc = "Resource assemblies",
+            doc = "Localized satellite assemblies, each in a folder named after its culture.",
             allow_files = True,  # [".dll"] currently does not work with empty file groups
             allow_empty = True,
         ),
         "deps": attr.label_list(
-            doc = "Other DLLs that this DLL depends on.",
+            doc = "The imports and libraries this import depends on.",
             providers = [DotnetAssemblyRuntimeInfo, DotnetAssemblyCompileInfo],
         ),
         "data": attr.label_list(
-            doc = "Other files that this DLL depends on at runtime",
+            doc = "Other files needed at run time.",
             allow_files = True,
+            cfg = native_transition,
         ),
         "targeting_pack_overrides": attr.string_dict(
-            doc = "Targeting packs like e.g. Microsoft.NETCore.App.Ref have a PackageOverride.txt that includes a list of NuGet packages that should be omitted in a compiliation because they are included in the targeting pack",
+            doc = """For a targeting pack: the packages the framework provides itself.
+
+Maps a lower cased package id to the newest version the framework supersedes.
+A dependency on that package at or below that version is not referenced.""",
             default = {},
         ),
         "framework_list": attr.string_dict(
-            doc = "Targeting packs like e.g. Microsoft.NETCore.App.Ref have a PlatformManifest.txt that includes all the DLLs that are included in the targeting pack. This is used to determine which version of a DLL should be used during compilation or runtime.",
+            doc = """For a targeting pack: the assemblies the framework provides.
+
+Maps a lower cased assembly name to the version the framework ships. A
+dependency on an assembly of the same name is only referenced when it is
+newer.""",
             default = {},
         ),
+        "framework_list_file_versions": attr.string_dict(
+            doc = "The file version of each assembly in `framework_list`.",
+            default = {},
+        ),
+        "framework_list_profiles": attr.string_dict(
+            doc = "The `;` separated profiles of each assembly in `framework_list` that is in any.",
+            default = {},
+        ),
+        "framework_list_analyzer_profiles": attr.string_dict(
+            doc = "The `;` separated profiles of each analyzer the pack's FrameworkList.xml lists, keyed by its path inside the package.",
+            default = {},
+        ),
+        "framework_references": attr.string_list(
+            doc = """The shared frameworks the package needs, from the `<frameworkReferences>` of its `.nuspec`.""",
+            default = [],
+        ),
         "sha512": attr.string(
-            doc = "The SHA512 sum of the NuGet package",
+            doc = "The subresource integrity of the `.nupkg`, written to the `deps.json` of binaries that depend on this import.",
         ),
         "nupkg": attr.label(
-            doc = "The `.nupkg` file providing this import",
+            doc = "The `.nupkg` this import was unpacked from, if any.",
             allow_single_file = True,
         ),
-    },
+        "portable_assets": attr.label(
+            doc = """Every runtime's assets of the package, for an app that runs on any runtime.
+
+A .NET tool package ships these. Without them, a tool package that depends on
+this import ships `libs` as they are and cannot ship `native`.""",
+            providers = [NuGetPortableAssetsInfo],
+        ),
+    }),
     toolchains = [
-        "//dotnet:toolchain_type",
+        "//dotnet/toolchain:toolchain_type",
     ],
     executable = False,
 )
@@ -207,6 +283,7 @@ def _import_dll(ctx):
         exports = [],
         transitive_compile_data = depset([]),
         transitive_refs = depset([]),
+        transitive_internals = depset([]),
         transitive_analyzers = depset([]),
         transitive_analyzers_csharp = depset([]),
         transitive_analyzers_fsharp = depset([]),
@@ -222,6 +299,7 @@ def _import_dll(ctx):
         xml_docs = [],
         native = [],
         data = ctx.files.data,
+        content_files = [],
         deps = depset([]),
         nuget_info = None,
         direct_deps_depsjson_fragment = {},
@@ -236,19 +314,20 @@ def _import_dll(ctx):
 
 import_dll = rule(
     _import_dll,
-    doc = "Imports a DLL",
+    doc = "Imports a single prebuilt assembly, which is both referenced at compile time and loaded at run time.",
     attrs = {
         "dll": attr.label(
-            doc = "The name of the library",
+            doc = "The assembly. Its file name, less `.dll`, is the assembly name.",
             mandatory = True,
             allow_single_file = True,
         ),
         "version": attr.string(
-            doc = "The version of the library",
+            doc = "The version of the assembly.",
         ),
         "data": attr.label_list(
-            doc = "Other files that this DLL depends on at runtime",
+            doc = "Other files needed at run time.",
             allow_files = True,
+            cfg = native_transition,
         ),
     },
     executable = False,

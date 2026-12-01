@@ -5,14 +5,40 @@ bzl_library(
     srcs = ["csharp_assembly.bzl"],
     visibility = ["//dotnet:__subpackages__"],
     deps = [
+        ":global_usings",
         ":razor",
         ":scoped_css",
+        ":sdk_analyzers",
+        ":xaml",
         "//dotnet/private:common",
         "//dotnet/private:nuget_version",
         "//dotnet/private:providers",
-        "//dotnet/private/icu:settings",
+        "//dotnet/private/rules/common:compiler_action",
+        "//dotnet/private/rules/common:resx",
         "//dotnet/private/sdk:packs",
-        "@bazel_skylib//lib:dicts",
+        "@bazel_skylib//lib:structs",
+    ],
+)
+
+bzl_library(
+    name = "global_usings",
+    srcs = ["global_usings.bzl"],
+    visibility = ["//dotnet:__subpackages__"],
+    deps = [
+        "//dotnet/private:common",
+        "//dotnet/private:msbuild_condition",
+        "//dotnet/private/sdk:implicit_usings",
+        "//dotnet/private/sdk:packs",
+    ],
+)
+
+bzl_library(
+    name = "sdk_analyzers",
+    srcs = ["sdk_analyzers.bzl"],
+    visibility = ["//dotnet:__subpackages__"],
+    deps = [
+        "//dotnet/private:common",
+        "//dotnet/private/sdk:packs",
     ],
 )
 
@@ -33,5 +59,15 @@ bzl_library(
     deps = [
         "//dotnet/private:common",
         "@bazel_lib//lib:base64",
+    ],
+)
+
+bzl_library(
+    name = "xaml",
+    srcs = ["xaml.bzl"],
+    visibility = ["//dotnet:__subpackages__"],
+    deps = [
+        "//dotnet/private:common",
+        "//dotnet/private/sdk:packs",
     ],
 )

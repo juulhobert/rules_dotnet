@@ -4,17 +4,13 @@ Rule for assembling the publish output of a .NET binary.
 
 load("@bazel_skylib//lib:dicts.bzl", "dicts")
 load("@bazel_skylib//lib:paths.bzl", "paths")
-load("@bazel_skylib//lib:shell.bzl", "shell")
-load("@rules_cc//cc:action_names.bzl", "CPP_LINK_EXECUTABLE_ACTION_NAME")
-load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
-load("//dotnet/private:common.bzl", "generate_depsjson", "generate_runtimeconfig", "get_toolchain", "is_from_nuget_package", "to_rlocation_path")
+load("//dotnet/private:common.bzl", "generate_depsjson", "generate_runtimeconfig", "is_from_nuget_package", "netframework_runtime_identifier", "resolve_runtime_pack_conflicts", "select_runtime_variants", "shared_framework_of_runtime_pack", "tfm_to_semver", "tfm_version", "to_rlocation_path")
 load(
     "//dotnet/private:providers.bzl",
     "DotnetAssemblyCompileInfo",
     "DotnetAssemblyRuntimeInfo",
     "DotnetBinaryInfo",
-    "DotnetNativeAotPackInfo",
-    "DotnetToolPackInfo",
+    "DotnetNativeToolsInfo",
 )
 load(
     "//dotnet/private/rules/blazor:blazor_wasm_publish.bzl",
@@ -30,415 +26,494 @@ load(
 load(
     "//dotnet/private/rules/common:publish_layout.bzl",
     "collect_assembly_files",
+    "publish_content_files",
     "publish_layout",
     "reject_conflicting_paths",
 )
-load("//dotnet/private/sdk:packs.bzl", "WASM_RID")
-load("//dotnet/private/sdk/nativeaot_packs:nativeaot_pack_transition.bzl", "nativeaot_pack_transition")
-load("//dotnet/private/transitions:tfm_transition.bzl", "tfm_transition")
+load("//dotnet/private/rules/publish_binary:copy_script.bzl", "declare_like", "run_copy_script")
+load("//dotnet/private/rules/publish_binary:native_aot.bzl", "NATIVE_AOT_MIN_MAJOR_VERSION", "native_aot_executable")
+load(
+    "//dotnet/private/rules/ready_to_run:ready_to_run.bzl",
+    "compile_ready_to_run",
+    "crossgen2_args",
+    "native_target",
+    "ready_to_run_framework",
+    "ready_to_run_references",
+)
+load("//dotnet/private/sdk:packs.bzl", "NETCORE_FRAMEWORK", "WASM_RID", "WINDOWS_ONLY_FRAMEWORKS")
+load("//dotnet/private/sdk/runtime_packs:runtime_pack.bzl", "runtime_pack_of_frameworks")
+load("//dotnet/private/transitions:tfm_transition.bzl", "publish_binary_transition", "tfm_transition")
 
-# How many sources one `cp` invocation takes. A self-contained publish copies
-# several hundred files into one directory, and the point of batching is lost if
-# the command line grows long enough to risk the execve argument limit.
-_COPY_BATCH = 128
+def _binary(ctx):
+    return ctx.split_attr.binary["binary"]
 
-def _render_copy_script(copies, is_windows, directories = []):
-    """The script that puts every published file in its place.
+def _native_tools(ctx):
+    """The native compiler the binary resolved for its own framework."""
+    return ctx.split_attr.binary["native_tools"][DotnetNativeToolsInfo]
 
-    A self-contained publish copies the whole runtime pack, so one process per
-    file - and a second one to create its directory - dominates the action.
-    Each directory is created once instead, and the files that keep their name
-    are copied in batches.
+def _publish_binary_impl(ctx):
+    # .NET Framework runs the binary from its output directory, on the
+    # framework installed in Windows.
+    if _binary(ctx)[DotnetBinaryInfo].netfx_layout != None:
+        return _netfx_publish(ctx)
 
-    Args:
-        copies: The (source, destination path) pairs to copy, one pair per destination.
-        is_windows: Whether the script is a batch file rather than a shell script.
-        directories: Directories to create even when no file lands in them.
+    _check_attributes(ctx)
+    publish = _publish_inputs(ctx)
+    _check_runtime(ctx, publish)
 
-    Returns:
-        A list of script lines.
-    """
-    script_body = ["@echo off"] if is_windows else ["#! /usr/bin/env bash", "set -eou pipefail"]
+    if ctx.attr.native_aot:
+        return _native_aot_publish(ctx, publish)
 
-    # Grouped by destination directory, in first-seen order. A file published
-    # under a different name cannot join a batch, but its directory is still
-    # created along with the rest.
-    same_name = {directory: [] for directory in directories}
-    renamed = []
+    managed = _managed_files(ctx, publish)
 
-    for (src, dst) in copies:
-        same_name.setdefault(paths.dirname(dst), [])
-        if src.basename == paths.basename(dst):
-            same_name[paths.dirname(dst)].append(src)
-        else:
-            renamed.append((src, dst))
+    if ctx.attr.single_file:
+        return _single_file_publish(ctx, publish, managed)
 
-    for (directory, sources) in same_name.items():
-        if is_windows:
-            script_body.append("if not exist \"{dir}\" @mkdir \"{dir}\" >NUL".format(dir = directory.replace("/", "\\")))
+    return _directory_publish(ctx, publish, managed)
 
-            # `copy` concatenates when handed several sources, so only the
-            # directory creation is shared on Windows.
-            for src in sources:
-                script_body.append("@copy /Y \"{src}\" \"{dir}\" >NUL".format(
-                    src = src.path.replace("/", "\\"),
-                    dir = directory.replace("/", "\\"),
-                ))
-            continue
+def _check_attributes(ctx):
+    attr = ctx.attr
 
-        script_body.append("mkdir -p {dir}".format(dir = shell.quote(directory)))
+    if attr.ready_to_run_composite and not (attr.ready_to_run and attr.self_contained):
+        fail("ready_to_run_composite requires ready_to_run and self_contained")
 
-        for start in range(0, len(sources), _COPY_BATCH):
-            script_body.append("cp -f {srcs} {dir}".format(
-                srcs = " ".join([shell.quote(src.path) for src in sources[start:start + _COPY_BATCH]]),
-                dir = shell.quote(directory),
-            ))
+    if attr.native_aot and attr.ready_to_run:
+        fail("native_aot cannot be combined with ready_to_run: it compiles ahead of time already")
 
-    for (src, dst) in renamed:
-        if is_windows:
-            script_body.append("@copy /Y \"{src}\" \"{dst}\" >NUL".format(
-                src = src.path.replace("/", "\\"),
-                dst = dst.replace("/", "\\"),
-            ))
-        else:
-            script_body.append("cp -f {src} {dst}".format(src = shell.quote(src.path), dst = shell.quote(dst)))
+    # ilc comes from the band of the framework the binary is built for, which
+    # can be lower than the one the publish asks for.
+    binary_framework = _binary(ctx)[DotnetAssemblyCompileInfo].target_framework
+    if attr.native_aot and tfm_version(binary_framework)[0] < NATIVE_AOT_MIN_MAJOR_VERSION:
+        fail("{}: native_aot needs .NET {} or later, but {} is built for {}.".format(
+            ctx.label,
+            NATIVE_AOT_MIN_MAJOR_VERSION,
+            _binary(ctx).label,
+            binary_framework,
+        ))
 
-    return script_body
+    if attr.single_file and not attr.self_contained:
+        fail("single_file requires self_contained")
 
-_NO_READY_TO_RUN = struct(replace = {}, extra = [])
+    if attr.single_file and attr.native_aot:
+        fail("single_file cannot be combined with native_aot: NativeAOT produces a single native binary already")
 
-def _native_target(runtime_identifier):
-    """Splits a runtime identifier into --targetos/--targetarch.
+    if (attr.include_native_libraries_for_self_extract or attr.enable_compression_in_single_file) and not attr.single_file:
+        fail("include_native_libraries_for_self_extract and enable_compression_in_single_file require single_file")
 
-    Both crossgen2 and ilc take the target this way, which is what lets either
-    of them cross-compile.
-    """
-    parts = runtime_identifier.split("-")
+    # The SDK refuses to trim Windows Forms and WPF, and NativeAOT trims.
+    windows_only = _windows_only_frameworks(_binary(ctx)[DotnetBinaryInfo])
+    if attr.native_aot and windows_only:
+        fail("{}: native_aot cannot publish {}, which runs on {}: Windows Forms and WPF do not support trimming, which NativeAOT implies.".format(
+            ctx.label,
+            _binary(ctx).label,
+            ", ".join(windows_only),
+        ))
 
-    if len(parts) < 2 or parts[0] not in ("linux", "osx", "win"):
-        fail("Cannot compile native code for {}".format(runtime_identifier))
+def _windows_only_frameworks(binary_info):
+    return [framework for framework in binary_info.runtime_frameworks if framework in WINDOWS_ONLY_FRAMEWORKS]
 
-    return ("windows" if parts[0] == "win" else parts[0], parts[-1])
-
-# The framework assemblies ilc has to initialise explicitly, because nothing
-# in the managed closure references them.
-_AOT_INIT_ASSEMBLIES = [
-    "System.Private.CoreLib",
-    "System.Private.StackTraceMetadata",
-    "System.Private.TypeLoader",
-    "System.Private.Reflection.Execution",
-]
-
-# The trimming switches the SDK turns on for a NativeAOT publish. A switch
-# removes the feature's code (`--feature`) and tells the runtime it is gone
-# (`--runtimeknob`); the debugger is the one feature the runtime reads from the
-# image instead, so it takes no knob.
-_AOT_FEATURE_SWITCHES = {
-    "System.Diagnostics.Debugger.IsSupported": False,
-    "Microsoft.Extensions.DependencyInjection.VerifyOpenGenericServiceTrimmability": True,
-    "System.ComponentModel.DefaultValueAttribute.IsSupported": False,
-    "System.ComponentModel.Design.IDesignerHost.IsSupported": False,
-    "System.ComponentModel.TypeConverter.EnableUnsafeBinaryFormatterInDesigntimeLicenseContextSerialization": False,
-    "System.ComponentModel.TypeDescriptor.IsComObjectDescriptorSupported": False,
-    "System.Data.DataSet.XmlSerializationIsSupported": False,
-    "System.Diagnostics.Tracing.EventSource.IsSupported": False,
-    "System.Linq.Enumerable.IsSizeOptimized": True,
-    "System.Linq.Expressions.CanEmitObjectArrayDelegate": False,
-    "System.Net.SocketsHttpHandler.Http3Support": False,
-    "System.Reflection.Metadata.MetadataUpdater.IsSupported": False,
-    "System.Resources.ResourceManager.AllowCustomResourceTypes": False,
-    "System.Resources.UseSystemResourceKeys": False,
-    "System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported": False,
-    "System.Runtime.InteropServices.BuiltInComInterop.IsSupported": False,
-    "System.Runtime.InteropServices.EnableConsumingManagedCodeFromNativeHosting": False,
-    "System.Runtime.InteropServices.EnableCppCLIHostActivation": False,
-    "System.Runtime.InteropServices.Marshalling.EnableGeneratedComInterfaceComImportInterop": False,
-    "System.Runtime.Serialization.EnableUnsafeBinaryFormatterSerialization": False,
-    "System.StartupHookProvider.IsSupported": False,
-    "System.Text.Encoding.EnableUnsafeUTF7Encoding": False,
-    "System.Text.Json.JsonSerializer.IsReflectionEnabledByDefault": False,
-    "System.Threading.Thread.EnableAutoreleasePool": False,
-}
-
-_AOT_SWITCHES_WITHOUT_KNOB = ["System.Diagnostics.Debugger.IsSupported"]
-
-# The order the runtime's static libraries have to reach the linker. Names are
-# given without the platform's `lib` prefix or archive extension; entries the
-# pack does not ship (the cryptography library differs by platform) are skipped.
-_AOT_LINK_ORDER = [
-    "System.Native",
-    "System.Globalization.Native",
-    "System.IO.Compression.Native",
-    "System.Net.Security.Native",
-    "System.Security.Cryptography.Native.Apple",
-    "System.Security.Cryptography.Native.OpenSsl",
-    "bootstrapper",
-    "Runtime.WorkstationGC",
-    "eventpipe-disabled",
-    "Runtime.VxsortDisabled",
-    "standalonegc-disabled",
-    "aotminipal",
-    "stdc++compat",
-    "z",
-    "brotlienc",
-    "brotlidec",
-    "brotlicommon",
-]
-
-# Libraries the runtime expects from the platform rather than from its pack,
-# keyed by the target operating systems a publish can link for. The C++ runtime
-# is absent because the pack's own libstdc++compat.a covers it.
-_AOT_SYSTEM_LIBS = {
-    "linux": ["dl", "rt", "m"],
-    "osx": ["dl", "objc", "m"],
-}
-
-# Apple frameworks the runtime links against. They come from the macOS SDK, so
-# the toolchain's sysroot has to carry them. See docs/README.md.
-_AOT_APPLE_FRAMEWORKS = [
-    "CoreFoundation",
-    "CryptoKit",
-    "Foundation",
-    "Network",
-    "Security",
-    "GSS",
-]
-
-def _direct_pinvokes(link_inputs):
-    """The framework libraries ilc binds directly instead of loading at runtime.
-
-    Read from the static libraries the pack ships, so that a platform's own
-    naming -- Apple's cryptography library against OpenSSL's -- falls out on
-    its own.
-    """
-    names = []
-
-    for basename in link_inputs:
-        name = basename[3:] if basename.startswith("lib") else basename
-        name = name.rsplit(".", 1)[0].removesuffix(".Aot")
-
-        if name.startswith("System."):
-            names.append(name)
-
-    return sorted(names)
-
-def _aot_closure(assembly_info, transitive_runtime_deps):
-    """Everything a NativeAOT publish has to account for.
-
-    Native libraries are still loaded at runtime, so they travel
-    beside the executable.
-    """
-    parts = [assembly_info] + transitive_runtime_deps
+def _publish_inputs(ctx):
+    """What every kind of publish starts from."""
+    binary = _binary(ctx)
+    binary_info = binary[DotnetBinaryInfo]
+    compile_info = binary[DotnetAssemblyCompileInfo]
 
     return struct(
-        libs = [file for part in parts for file in part.libs],
-        native = [file for part in parts for file in part.native],
-        data = [file for part in parts for file in part.data],
-        appsetting_files = assembly_info.appsetting_files.to_list(),
+        binary_info = binary_info,
+        assembly_info = binary[DotnetAssemblyRuntimeInfo],
+        # One configuration of each library, the one the deps.json lists, so
+        # that a library built for two frameworks is published once.
+        transitive_runtime_deps = select_runtime_variants(binary_info.transitive_runtime_deps),
+        # The framework the binary is built for, and so runs on, whatever
+        # framework the publish asked for.
+        binary_framework = compile_info.target_framework,
+        runtime_identifier = ctx.attr.runtime_identifier or binary_info.runtime_pack_info.runtime_identifier,
+        # Only a self-contained publish ships the runtime, and only it and
+        # NativeAOT, which compiles in every shared framework but
+        # Microsoft.NETCore.App from its pack, take the runtime packs: those of
+        # the shared frameworks the binary runs on, which `_check_runtime`
+        # holds to its own when framework references are strict.
+        runtime_pack_info = runtime_pack_of_frameworks(binary_info.runtime_pack_info, binary_info.runtime_frameworks) if ctx.attr.self_contained or ctx.attr.native_aot else None,
     )
 
-def _aot_link_libraries(link_inputs):
-    """The pack's static libraries, in the order the linker needs them."""
-    libraries = []
+def _takes_runtime_packs(attr):
+    """Whether the publish ships, compiles against or compiles in the runtime packs."""
+    return attr.self_contained or attr.ready_to_run or attr.native_aot
 
-    for name in _AOT_LINK_ORDER:
-        for basename in ["lib{}.a".format(name), "lib{}.o".format(name)]:
-            library = link_inputs.get(basename)
+def _publish_kind(attr):
+    if attr.native_aot:
+        return "NativeAOT"
+    return "self-contained" if attr.self_contained else "ReadyToRun"
 
-            if library:
-                libraries.append(library)
+def _check_runtime(ctx, publish):
+    """Checks that the publish can target, and ship, the runtime the binary runs on."""
+    binary = _binary(ctx).label
 
-    return libraries
+    windows_only = _windows_only_frameworks(publish.binary_info)
+    if windows_only and not publish.runtime_identifier.startswith("win"):
+        fail("{}: {} runs on {}, which only exists on Windows. Set `runtime_identifier` to a Windows one, such as win-x64.".format(
+            ctx.label,
+            binary,
+            ", ".join(windows_only),
+        ))
 
-def _ilc_compile(ctx, dll, closure, aot):
-    """Compiles the whole managed closure to one native object file.
+    if not publish.runtime_identifier or (publish.runtime_pack_info and not publish.runtime_pack_info.assembly_runtime_infos):
+        fail("No runtime pack found for target framework {} and runtime identifier {}".format(
+            ctx.attr.target_framework,
+            ctx.attr.runtime_identifier or "<host>",
+        ))
 
-    Returns that object and the list of symbols to export from the executable
-    linked from it.
+    # Under strict framework references the runtime packs are those of the
+    # shared frameworks the binary references itself.
+    missing = [
+        framework
+        for framework in publish.binary_info.runtime_frameworks
+        if framework not in publish.binary_info.own_frameworks
+    ]
+    if ctx.attr.strict_framework_references and _takes_runtime_packs(ctx.attr) and missing:
+        fail("{}: {} runs on {}, which one of its dependencies references, but a {} publish only takes the runtime packs of the shared frameworks the binary references itself. Add {} to the `framework_references` of {}, or take the frameworks of dependencies too with `strict_framework_references = False` on the publish or --@rules_dotnet//dotnet/settings:strict_framework_references=false.".format(
+            ctx.label,
+            binary,
+            ", ".join(missing),
+            _publish_kind(ctx.attr),
+            " and ".join(["\"{}\"".format(framework) for framework in missing]),
+            binary,
+        ))
+
+    # Otherwise the runtime packs are those of every shared framework with one
+    # for the runtime identifier, which need not include each the binary runs
+    # on. NativeAOT needs them too: it compiles in every shared framework but
+    # Microsoft.NETCore.App from its runtime pack.
+    if _takes_runtime_packs(ctx.attr):
+        packed = [shared_framework_of_runtime_pack(pack.name) for pack in publish.binary_info.runtime_pack_info.assembly_runtime_infos]
+        unpacked = [framework for framework in publish.binary_info.runtime_frameworks if framework not in packed]
+        if unpacked:
+            fail("{}: {} runs on {}, which has no runtime pack for {} and runtime identifier {}.".format(
+                ctx.label,
+                binary,
+                ", ".join(unpacked),
+                publish.binary_framework,
+                publish.binary_info.runtime_pack_info.runtime_identifier,
+            ))
+
+def _native_aot_publish(ctx, publish):
+    """One native executable, with what it loads or serves at run time beside it."""
+    assembly_info = publish.assembly_info
+    parts = [assembly_info] + publish.transitive_runtime_deps
+
+    # The NativeAOT pack replaces Microsoft.NETCore.App, but every other shared
+    # framework the binary runs on, such as Microsoft.AspNetCore.App, is
+    # compiled in from its runtime pack, as the SDK does. Without them ilc
+    # cannot resolve the framework and compiles code that throws instead. ilc
+    # keeps the first reference of each name, so a dependency and a pack never
+    # both pass one: as in a self-contained publish, the newer copy wins.
+    references = resolve_runtime_pack_conflicts(
+        [
+            pack
+            for pack in publish.runtime_pack_info.assembly_runtime_infos
+            if shared_framework_of_runtime_pack(pack.name) != NETCORE_FRAMEWORK
+        ],
+        publish.transitive_runtime_deps,
+    )
+
+    executable = native_aot_executable(
+        ctx,
+        _native_tools(ctx),
+        publish.binary_info.dll,
+        assembly_info.libs + references.pack_libs + references.dependency_libs,
+        publish.runtime_identifier,
+        ctx.attr.target_framework,
+        publish.binary_framework,
+        publish.binary_info.winexe,
+    )
+
+    # Nothing managed survives the compile: no deps.json, runtimeconfig or
+    # apphost. Native libraries are still loaded at run time.
+    content_files = publish_content_files(ctx.label, assembly_info, publish.transitive_runtime_deps)
+    beside = [(file.basename, file) for part in parts for file in part.native] + [
+        (file.basename, file)
+        for file in assembly_info.appsetting_files.to_list()
+    ] + [
+        (entry.dest, entry.file)
+        for entry in content_files
+    ] + [
+        (entry.publish_path, entry.file)
+        for entry in publish.binary_info.static_web_files
+    ]
+    reject_conflicting_paths(beside, ctx.label, content_files = content_files)
+
+    # The runtime is compiled into the executable, so its layer stays empty.
+    return _executable_publish(
+        ctx,
+        executable,
+        beside,
+        [file for part in parts for file in part.data],
+        _dependency_layers(publish.transitive_runtime_deps, None),
+    )
+
+def _managed_files(ctx, publish):
+    """The files of a publish that runs on the .NET host, and where each goes.
+
+    Returns:
+        A struct of the `depsjson` and `runtimeconfig` written for the publish,
+        the `assembly_files` and `runtime_pack_files` it ships, their `layout`,
+        the `ready_to_run` images replacing assemblies, and the `layers` of the
+        dependencies' files.
     """
-    ilc = ctx.attr._ilcompiler_pack[DotnetToolPackInfo]
 
-    # The AOT framework replaces the JIT one wholesale: ilc compiles the app
-    # and its dependencies against assemblies built for ahead-of-time use. The
-    # app's own assembly is the input rather than a reference.
-    references = {reference.path: reference for reference in aot.pack.libs + closure.libs}
-    references.pop(dll.path, None)
+    # A single-file publish bundles both, so they stay out of its directory.
+    meta_dir = "{}/{}/{}".format(ctx.label.name, "bundle" if ctx.attr.single_file else "publish", publish.runtime_identifier)
 
-    object_file = ctx.actions.declare_file(aot.prefix + ".o")
-    exports_file = ctx.actions.declare_file(aot.prefix + ".exports")
+    depsjson = ctx.actions.declare_file("{}/{}.deps.json".format(meta_dir, publish.assembly_info.name))
+    depsjson_struct = generate_depsjson(
+        ctx,
+        ctx.attr.target_framework,
+        ctx.attr.self_contained,
+        publish.assembly_info,
+        publish.transitive_runtime_deps,
+        publish.runtime_pack_info,
+    )
+    ctx.actions.write(output = depsjson, content = json.encode(depsjson_struct))
 
-    # Every path reaches ilc as a File so that path mapping can rewrite it; a
-    # path baked into a string at analysis time would survive unmapped.
-    args = ctx.actions.args()
-    args.add(dll)
-    args.add(object_file, format = "-o:%s")
-    args.add("--targetos:" + aot.os)
-    args.add("--targetarch:" + aot.arch)
-    args.add_all(references.values(), format_each = "-r:%s")
-    args.add("-O")
-    args.add("--dehydrate")
-    args.add(exports_file, format = "--exportsfile:%s")
-    args.add("--export-dynamic-symbol:DotNetRuntimeDebugHeader")
-    args.add_all(_AOT_INIT_ASSEMBLIES, format_each = "--initassembly:%s")
+    runtimeconfig = ctx.actions.declare_file("{}/{}.runtimeconfig.json".format(meta_dir, publish.assembly_info.name))
+    ctx.actions.write(
+        output = runtimeconfig,
+        content = json.encode(generate_runtimeconfig(
+            ctx.attr.target_framework,
+            publish.binary_info.runtime_frameworks,
+            ctx.attr.self_contained,
+            ctx.attr.roll_forward_behavior,
+            publish.runtime_pack_info,
+            publish.binary_info.framework_version,
+        )),
+    )
 
-    # The bootstrapper calls into the class library through a fixed set of
-    # entry points, which only exist if ilc is asked to emit them.
-    args.add("--generateunmanagedentrypoints:System.Private.CoreLib")
-    args.add_all(_direct_pinvokes(aot.pack.link_inputs), format_each = "--directpinvoke:%s")
+    assembly_files = collect_assembly_files(ctx.label, publish.assembly_info, publish.transitive_runtime_deps, depsjson_struct)
+    runtime_pack_files = _runtime_pack_files(publish.runtime_pack_info, depsjson_struct)
+    layout = publish_layout(publish.binary_info, assembly_files, runtime_pack_files)
 
-    for switch in sorted(_AOT_FEATURE_SWITCHES):
-        setting = "{}={}".format(switch, "true" if _AOT_FEATURE_SWITCHES[switch] else "false")
-        args.add("--feature:" + setting)
+    # Before any ReadyToRun or copy action is declared, so that a collision
+    # names the targets at fault rather than surfacing as conflicting actions.
+    reject_conflicting_paths(layout, ctx.label, content_files = assembly_files.content_files)
 
-        if switch not in _AOT_SWITCHES_WITHOUT_KNOB:
-            args.add("--runtimeknob:" + setting)
+    ready_to_run = _NO_READY_TO_RUN
+    if ctx.attr.ready_to_run:
+        ready_to_run = _ready_to_run_images(ctx, publish, assembly_files, runtime_pack_files)
 
-    args.add("--runtimeknob:RUNTIME_IDENTIFIER=" + aot.rid)
-    args.add("--stacktracedata")
-    args.add("--scanreflection")
-    args.add("--methodbodyfolding:generic")
+    return struct(
+        depsjson = depsjson,
+        runtimeconfig = runtimeconfig,
+        assembly_files = assembly_files,
+        runtime_pack_files = runtime_pack_files,
+        layout = layout,
+        ready_to_run = ready_to_run,
+        layers = _dependency_layers(publish.transitive_runtime_deps, publish.runtime_pack_info, ready_to_run),
+    )
 
-    # A warning from framework code is not the user's to fix, and one bad
-    # method should not fail the whole publish.
-    args.add("--singlewarn")
-    args.add("--nosinglewarnassembly:" + aot.name)
-    args.add("--resilient")
-    args.set_param_file_format("multiline")
-    args.use_param_file("@%s", use_always = True)
+def _directory_publish(ctx, publish, managed):
+    """A framework-dependent or self-contained publish: a directory started by an apphost."""
+    root = "{}/publish/{}".format(ctx.label.name, publish.runtime_identifier)
+    entries = _publish_entries(managed.layout, managed.ready_to_run)
 
-    ctx.actions.run(
-        executable = ilc.tool,
-        arguments = [args],
-        inputs = depset(
-            [dll] + references.values(),
-            transitive = [ilc.files],
+    published = run_copy_script(
+        ctx,
+        [(file, declare_like(ctx, file, "{}/{}".format(root, path))) for (path, file) in entries.items()],
+        "copy",
+        "DotnetPublishCopy",
+        "Assembling publish output for %{label}",
+    )
+    main_dll = ctx.actions.declare_file("{}/{}".format(root, publish.binary_info.dll.basename))
+
+    apphost = ctx.actions.declare_file(_executable_name(main_dll, publish.runtime_identifier), sibling = main_dll)
+    _stamp_host(
+        ctx,
+        publish.binary_info.apphost_pack_info.apphost,
+        main_dll,
+        apphost,
+        publish.runtime_identifier,
+        publish.binary_info.winexe,
+        "DotnetApphostShim",
+        "Creating apphost shim for %{label}",
+    )
+
+    output_groups = _publish_layers(
+        ctx,
+        dicts.add(
+            entries,
+            {file.basename: file for file in [apphost, managed.runtimeconfig, managed.depsjson]},
+            _runfiles_entries(ctx, apphost, managed.assembly_files.data),
         ),
-        outputs = [object_file, exports_file],
-        mnemonic = "Ilc",
-        progress_message = "Compiling %{label} to native code",
-        execution_requirements = {"supports-path-mapping": "1"},
+        managed.layers,
     )
 
-    return struct(object_file = object_file, exports_file = exports_file)
-
-def _ilc_link(ctx, compiled, aot):
-    """Links the compiled object into a native executable."""
-    toolchain = ctx.toolchains["@bazel_tools//tools/cpp:toolchain_type"]
-
-    if toolchain == None:
-        fail("NativeAOT needs a C/C++ toolchain to link with, but none is registered")
-
-    cc_toolchain = toolchain.cc
-    feature_configuration = cc_common.configure_features(
-        ctx = ctx,
-        cc_toolchain = cc_toolchain,
-        requested_features = ctx.features,
-        unsupported_features = ctx.disabled_features,
-    )
-    linker = cc_common.get_tool_for_action(
-        feature_configuration = feature_configuration,
-        action_name = CPP_LINK_EXECUTABLE_ACTION_NAME,
-    )
-    link_variables = cc_common.create_link_variables(
-        feature_configuration = feature_configuration,
-        cc_toolchain = cc_toolchain,
-    )
-
-    is_apple = aot.os == "osx"
-    libraries = _aot_link_libraries(aot.pack.link_inputs)
-    executable = ctx.actions.declare_file(aot.prefix)
-
-    # Ordered the way a Unix linker reads its command line: the object first,
-    # then the archives that satisfy it, then the system libraries.
-    args = ctx.actions.args()
-
-    # Whatever the toolchain itself needs to target this platform: the sysroot
-    # on a hermetic toolchain, the SDK path on Apple. These arrive as plain
-    # strings, some of them output paths, which is why this action cannot opt
-    # in to path mapping the way `Ilc` does.
-    args.add_all(cc_common.get_memory_inefficient_command_line(
-        feature_configuration = feature_configuration,
-        action_name = CPP_LINK_EXECUTABLE_ACTION_NAME,
-        variables = link_variables,
-    ))
-    args.add(compiled.object_file)
-    args.add("-o", executable)
-
-    if is_apple:
-        # Exports only what ilc listed and drops the rest. There is no Linux
-        # counterpart: the runtime relies on sections a GC-ing linker cannot
-        # prove are reachable.
-        args.add("-exported_symbols_list", compiled.exports_file)
-
-    args.add_all(libraries)
-
-    if not is_apple:
-        args.add("-Wl,--build-id=sha1")
-        args.add("-Wl,--as-needed")
-        args.add("-pthread")
-
-    args.add_all(_AOT_SYSTEM_LIBS[aot.os], format_each = "-l%s")
-
-    if is_apple:
-        args.add_all(_AOT_APPLE_FRAMEWORKS, before_each = "-framework")
-    else:
-        # The hardening the runtime ships with: read-only relocations,
-        # immediate binding, and a position-independent executable.
-        args.add("-Wl,-z,relro")
-        args.add("-Wl,-z,now")
-        args.add("-pie")
-        args.add("-Wl,-pie")
-
-    ctx.actions.run(
-        executable = linker,
-        arguments = [args],
-        inputs = depset(
-            [compiled.object_file, compiled.exports_file] + libraries,
-            transitive = [cc_toolchain.all_files],
+    return [
+        DefaultInfo(
+            executable = apphost,
+            files = depset([apphost, main_dll, managed.runtimeconfig, managed.depsjson] + published),
+            # Data files are runfiles, not files at a relative path: the app
+            # resolves them with the runfiles library, and packaging has to
+            # carry runfiles along (`include_runfiles` on rules_pkg's
+            # `pkg_tar`, for one).
+            runfiles = ctx.runfiles(files = managed.assembly_files.data),
         ),
-        outputs = [executable],
-        env = cc_common.get_environment_variables(
-            feature_configuration = feature_configuration,
-            action_name = CPP_LINK_EXECUTABLE_ACTION_NAME,
-            variables = link_variables,
+        OutputGroupInfo(**output_groups),
+    ]
+
+def _single_file_publish(ctx, publish, managed):
+    """A self-contained publish bundled into one executable, as `PublishSingleFile` does."""
+    files = managed.assembly_files
+    runtime_libs = [lib for pack in managed.runtime_pack_files for lib in pack.libs]
+    runtime_native = [file for pack in managed.runtime_pack_files for file in pack.native]
+
+    # The runtime's own native libraries are linked into singlefilehost, as
+    # their `DropFromSingleFile` marks in the pack's RuntimeList.xml say.
+    dropped = {
+        file: None
+        for pack in managed.runtime_pack_files
+        if pack.name.startswith("Microsoft.NETCore.App.Runtime.")
+        for file in pack.native
+    }
+    native = [file for file in files.native + runtime_native if file not in dropped]
+
+    # As MSBuild does: assemblies are bundled, native libraries only when
+    # asked, and everything else stays beside the executable.
+    bundled = {
+        file: None
+        for file in [publish.binary_info.dll] + files.libs + files.resource_assemblies + runtime_libs +
+                    (native if ctx.attr.include_native_libraries_for_self_extract else [])
+    }
+
+    executable = _bundle(
+        ctx,
+        publish,
+        dicts.add(
+            _publish_entries([(path, file) for (path, file) in managed.layout if file in bundled], managed.ready_to_run),
+            {file.basename: file for file in [managed.runtimeconfig, managed.depsjson]},
         ),
-        mnemonic = "IlcLink",
-        progress_message = "Linking native executable for %{label}",
     )
 
-    return executable
-
-def _native_aot_executable(ctx, dll, closure, runtime_identifier, target_framework):
-    """Compiles the managed closure to native code and links it into one executable."""
-    pack = ctx.attr._nativeaot_pack[0][DotnetNativeAotPackInfo]
-
-    if not pack.libs:
-        fail("NativeAOT is not available for {} on {}".format(target_framework, runtime_identifier))
-
-    (target_os, target_arch) = _native_target(runtime_identifier)
-
-    if target_os not in _AOT_SYSTEM_LIBS:
-        fail("NativeAOT cannot target {} yet: only Linux and macOS are supported".format(target_os))
-
-    name = dll.basename.removesuffix(".dll")
-    aot = struct(
-        pack = pack,
-        rid = runtime_identifier,
-        os = target_os,
-        arch = target_arch,
-        name = name,
-        # The executable's path; the object and the export list sit beside it
-        # under their own extensions.
-        prefix = "{}/aot/{}/{}".format(ctx.label.name, runtime_identifier, name),
+    return _executable_publish(
+        ctx,
+        executable,
+        [(path, file) for (path, file) in managed.layout if file not in bundled and file not in dropped],
+        files.data,
+        managed.layers,
     )
 
-    return _ilc_link(ctx, _ilc_compile(ctx, dll, closure, aot), aot)
+# Publish settings that only apply to .NET.
+_NOT_FOR_NETFX = [
+    "self_contained",
+    "ready_to_run",
+    "ready_to_run_composite",
+    "native_aot",
+    "single_file",
+    "include_native_libraries_for_self_extract",
+    "enable_compression_in_single_file",
+]
+
+def _netfx_publish(ctx):
+    """A .NET Framework publish: the binary's output directory, without PDBs."""
+    binary = _binary(ctx)
+    binary_info = binary[DotnetBinaryInfo]
+    transitive_runtime_deps = binary_info.transitive_runtime_deps
+
+    for attribute in _NOT_FOR_NETFX:
+        if getattr(ctx.attr, attribute):
+            fail(("{}: `{}` does not apply to {}, which targets .NET Framework: the framework " +
+                  "installed in Windows runs it.").format(ctx.label, attribute, binary.label))
+
+    # The runtime identifier the binary was built for.
+    runtime_identifier = ctx.attr.runtime_identifier
+    if ctx.attr.runtime_identifier_from_platform:
+        runtime_identifier = netframework_runtime_identifier(runtime_identifier)
+    if not runtime_identifier.startswith("win"):
+        fail(("{}: {} targets .NET Framework, which only runs on Windows, so it cannot be " +
+              "published for runtime identifier {}. Set `runtime_identifier` to a Windows " +
+              "one, such as win-x64, or leave it unset.").format(ctx.label, binary.label, repr(runtime_identifier)))
+
+    reject_conflicting_paths(binary_info.netfx_layout, ctx.label)
+    entries = _publish_entries(binary_info.netfx_layout)
+
+    root = "{}/publish/{}".format(ctx.label.name, runtime_identifier)
+    published = run_copy_script(
+        ctx,
+        [(file, declare_like(ctx, file, "{}/{}".format(root, path))) for (path, file) in entries.items()],
+        "copy",
+        "DotnetPublishCopy",
+        "Assembling publish output for %{label}",
+    )
+    executable = ctx.actions.declare_file("{}/{}".format(root, binary_info.dll.basename))
+    data = binary[DotnetAssemblyRuntimeInfo].data + [file for dep in transitive_runtime_deps for file in dep.data]
+
+    # Run from its runfiles, the executable needs the files beside it there too.
+    beside = [(path, file) for (path, file) in entries.items() if path != executable.basename]
+    output_groups = _publish_layers(
+        ctx,
+        dicts.add(entries, _runfiles_entries(ctx, executable, data, beside = beside)),
+        _dependency_layers(transitive_runtime_deps, None),
+    )
+
+    return [
+        DefaultInfo(
+            executable = executable,
+            files = depset(published),
+            runfiles = ctx.runfiles(files = published + data),
+        ),
+        OutputGroupInfo(**output_groups),
+    ]
+
+def _executable_publish(ctx, executable, beside, data, dependency_layers):
+    """A publish that is one executable with files copied beside it.
+
+    Args:
+        ctx: The rule context.
+        executable: The executable.
+        beside: The (path, File) pairs to copy beside it. Where two take the
+            same path the last wins, as in a publish directory.
+        data: The data files, which travel as runfiles.
+        dependency_layers: The layer of each dependency's files, from `_dependency_layers`.
+
+    Returns:
+        The DefaultInfo and OutputGroupInfo of the publish.
+    """
+    beside = _publish_entries(beside).items()
+
+    sidecars = []
+    if beside:
+        sidecars = run_copy_script(
+            ctx,
+            [(file, declare_like(ctx, file, path, sibling = executable)) for (path, file) in beside],
+            "sidecars",
+            "DotnetCopySidecars",
+            "Copying sidecars for %{label}",
+        )
+
+    # The sidecars are runfiles too. The layers copy them from their sources
+    # rather than from beside the executable.
+    output_groups = _publish_layers(
+        ctx,
+        dicts.add(
+            _publish_entries(beside),
+            {executable.basename: executable},
+            _runfiles_entries(ctx, executable, data, beside = beside),
+        ),
+        dependency_layers,
+    )
+
+    return [
+        DefaultInfo(
+            executable = executable,
+            files = depset([executable] + sidecars),
+            runfiles = ctx.runfiles(files = sidecars + data),
+        ),
+        OutputGroupInfo(**output_groups),
+    ]
 
 def _runtime_pack_files(runtime_pack_info, deps_json_struct):
     """The files each runtime pack contributes to the publish, one struct per pack.
 
-    A user dependency that overrides a runtime pack DLL drops it from the
-    pack's deps.json target, and then the pack's copy is not published.
+    A pack's file is left out when a user dependency overrides it, which drops
+    it from the pack's deps.json target.
     """
     if not runtime_pack_info:
         return []
@@ -450,6 +525,7 @@ def _runtime_pack_files(runtime_pack_info, deps_json_struct):
         target = targets.get("runtimepack.{}/{}".format(pack.name, pack.version)) or {}
 
         packs.append(struct(
+            name = pack.name,
             libs = [file for file in pack.libs if file.basename in target.get("runtime", {})],
             native = [file for file in pack.native if file.basename in target.get("native", {})],
             data = pack.data,
@@ -457,17 +533,239 @@ def _runtime_pack_files(runtime_pack_info, deps_json_struct):
 
     return packs
 
+_NO_READY_TO_RUN = struct(replace = {}, extra = [])
+
+def _publish_entries(layout, ready_to_run = _NO_READY_TO_RUN):
+    """The file each publish path holds, with ReadyToRun images in place of their assemblies.
+
+    Keyed by path, the last pair winning: the binary's own assembly arrives
+    twice, and two packages may ship a file of the same name.
+    """
+    entries = {path: ready_to_run.replace.get(file.path, file) for (path, file) in layout}
+
+    for file in ready_to_run.extra:
+        entries[file.basename] = file
+
+    return entries
+
+def _executable_name(dll, runtime_identifier):
+    """The name of the executable that starts `dll` on `runtime_identifier`."""
+    return paths.replace_extension(dll.basename, ".exe" if runtime_identifier.startswith("win") else "")
+
+def _stamp_host(ctx, host, dll, output, runtime_identifier, winexe, mnemonic, progress_message):
+    """Copies a host (apphost or singlefilehost) to `output`, set to start `dll` from beside it.
+
+    `winexe` gives it the Windows GUI subsystem, so that it starts without a console window.
+    """
+    ctx.actions.run(
+        mnemonic = mnemonic,
+        progress_message = progress_message,
+        executable = ctx.attr._apphost_shimmer.files_to_run,
+        arguments = [host.path, dll.basename, output.path, runtime_identifier, "true" if winexe else "false"],
+        # Not the assembly, whose name is all the host records: depending on it
+        # would tie the host, and so the app layer, to the whole publish copy.
+        inputs = depset([host], transitive = [ctx.attr._apphost_shimmer.default_runfiles.files]),
+        tools = [ctx.attr._apphost_shimmer.files, ctx.attr._apphost_shimmer.default_runfiles.files],
+        outputs = [output],
+    )
+
+def _bundle_spec(entry):
+    (path, file) = entry
+    return "{}={}".format(path, file.path)
+
+def _bundle(ctx, publish, bundle):
+    """Appends files to a copy of singlefilehost that starts the binary.
+
+    Args:
+        ctx: The rule context.
+        publish: The struct from `_publish_inputs`.
+        bundle: The File to bundle at each path.
+
+    Returns:
+        The executable.
+    """
+    singlefilehost = publish.binary_info.apphost_pack_info.singlefilehost
+
+    if singlefilehost == None:
+        fail("The apphost pack for {} has no singlefilehost".format(publish.runtime_identifier))
+
+    dll = publish.binary_info.dll
+    name = _executable_name(dll, publish.runtime_identifier)
+
+    # Stamped where the bundler does not write: it copies the host to the
+    # executable's path before appending the bundle.
+    host = ctx.actions.declare_file("{}/bundle/{}/{}".format(ctx.label.name, publish.runtime_identifier, name))
+    _stamp_host(
+        ctx,
+        singlefilehost,
+        dll,
+        host,
+        publish.runtime_identifier,
+        publish.binary_info.winexe,
+        "DotnetSingleFileHost",
+        "Creating single-file host for %{label}",
+    )
+
+    executable = ctx.actions.declare_file("{}/publish/{}/{}".format(ctx.label.name, publish.runtime_identifier, name))
+
+    # The runtime pack's identifier is portable, so it names the operating
+    # system plainly where the publish's may name a distribution.
+    (target_os, target_arch) = native_target(publish.runtime_pack_info.runtime_identifier)
+    options = [
+        option
+        for (option, enabled) in [
+            ("BundleNativeBinaries", ctx.attr.include_native_libraries_for_self_extract),
+            ("EnableCompression", ctx.attr.enable_compression_in_single_file),
+        ]
+        if enabled
+    ]
+
+    args = ctx.actions.args()
+    args.add("--bundle")
+    args.add(host)
+    args.add(executable)
+    args.add(target_os)
+    args.add(target_arch)
+
+    # The bundle format is the binary's runtime's, which is what reads it.
+    args.add(tfm_to_semver(publish.binary_framework))
+    args.add(dll.basename.removesuffix(".dll"))
+    args.add(", ".join(options) or "None")
+    args.add_all(sorted(bundle.items()), map_each = _bundle_spec)
+    args.set_param_file_format("multiline")
+    args.use_param_file("@%s", use_always = True)
+
+    ctx.actions.run(
+        mnemonic = "DotnetSingleFileBundle",
+        progress_message = "Bundling %{label} into a single file",
+        executable = ctx.attr._apphost_shimmer.files_to_run,
+        arguments = [args],
+        inputs = depset([host] + bundle.values(), transitive = [ctx.attr._apphost_shimmer.default_runfiles.files]),
+        tools = [ctx.attr._apphost_shimmer.files, ctx.attr._apphost_shimmer.default_runfiles.files],
+        outputs = [executable],
+    )
+
+    return executable
+
+def _ready_to_run_images(ctx, publish, assembly_files, runtime_pack_files):
+    """The ReadyToRun images of the published assemblies.
+
+    Returns:
+        A struct of `replace`, the image of each assembly keyed by the
+        assembly's path, and `extra`, images published besides.
+    """
+
+    # The shared frameworks the binary runs on, as each target below it
+    # compiled its images against those it runs on.
+    framework = ready_to_run_framework(publish.binary_info.runtime_pack_info, publish.binary_info.runtime_frameworks)
+
+    # Runtime pack assemblies already ship as ReadyToRun images; only a
+    # composite image, which has to cover the framework, recompiles them.
+    compiled = [publish.binary_info.dll] + assembly_files.libs
+    if ctx.attr.ready_to_run_composite:
+        compiled += [lib for pack in runtime_pack_files for lib in pack.libs]
+
+    # By name, the last winning, as the layout does with two packages shipping
+    # the same assembly.
+    assemblies = {assembly.basename: assembly for assembly in compiled}.values()
+    root = "{}/r2r/{}".format(ctx.label.name, publish.runtime_identifier)
+
+    if ctx.attr.ready_to_run_composite:
+        return _composite_image(ctx, publish, framework, assemblies, root + "/composite")
+
+    return _per_assembly_images(ctx, publish, framework, assemblies, root)
+
+def _composite_image(ctx, publish, framework, assemblies, directory):
+    """Compiles one image covering every assembly, which each is rewritten to refer to."""
+    crossgen2 = _native_tools(ctx).crossgen2
+    image = ctx.actions.declare_file("{}/{}.r2r.dll".format(directory, publish.assembly_info.name))
+    components = {
+        assembly.path: ctx.actions.declare_file("{}/{}".format(directory, assembly.basename))
+        for assembly in assemblies
+    }
+
+    # The image covers the framework, and depends on every assembly anyway, so
+    # everything else is a reference.
+    framework_paths = {lib.path: None for lib in framework.libs}
+    args = crossgen2_args(ctx.actions, framework, [assembly for assembly in assemblies if assembly.path not in framework_paths])
+    args.add("--composite")
+    args.add(image, format = "--out:%s")
+    args.add_all(assemblies)
+
+    ctx.actions.run(
+        executable = crossgen2.tool,
+        arguments = [args],
+        inputs = depset(assemblies, transitive = [framework.files, crossgen2.files]),
+        outputs = [image] + components.values(),
+        mnemonic = "Crossgen2Composite",
+        progress_message = "Compiling composite ReadyToRun image for %{label}",
+        execution_requirements = {"supports-path-mapping": "1"},
+    )
+
+    return struct(replace = components, extra = [image])
+
+def _per_assembly_images(ctx, publish, framework, assemblies, directory):
+    """The images the targets below the binary compiled, and the rest compiled here.
+
+    An imported DLL compiles nothing, and a target pinning its own runtime
+    identifier compiled against another runtime pack.
+    """
+    runtime_infos = [publish.assembly_info] + publish.transitive_runtime_deps
+    images = _shipped_images(runtime_infos, framework, {assembly.path: None for assembly in assemblies})
+    remaining = [assembly for assembly in assemblies if assembly.path not in images]
+
+    if remaining:
+        crossgen2 = _native_tools(ctx).crossgen2
+        owners = {lib.path: info for info in runtime_infos for lib in info.libs}
+
+        for assembly in remaining:
+            image = ctx.actions.declare_file("{}/{}".format(directory, assembly.basename))
+            owner = owners[assembly.path]
+            compile_ready_to_run(ctx.actions, crossgen2, framework, ready_to_run_references(owner.libs, owner.deps), assembly, image)
+            images[assembly.path] = image
+
+    return struct(replace = images, extra = [])
+
+def _shipped_images(runtime_infos, framework, published):
+    """The images the targets below the binary compiled for the published assemblies.
+
+    A package reached in several configurations compiles its assembly in each,
+    possibly against different files. The image compiled against published
+    files wins, else the first by path, so that graph order cannot decide.
+
+    Args:
+        runtime_infos: The DotnetAssemblyRuntimeInfo of the binary and everything it depends on.
+        framework: The publish's framework, from `ready_to_run_framework`.
+        published: The paths of the published assemblies, as dict keys.
+
+    Returns:
+        The image of each assembly a target compiled, keyed by the assembly's path.
+    """
+    candidates = {}
+    for info in runtime_infos:
+        for entry in getattr(info, "ready_to_run", None) or []:
+            if entry.framework == framework.key and entry.assembly.path in published:
+                candidates.setdefault(entry.assembly.path, []).append(entry)
+
+    shipped = {}
+    for (path, entries) in candidates.items():
+        if len(entries) > 1:
+            entries = sorted(entries, key = lambda entry: entry.image.path)
+            entries = [entry for entry in entries if all([file.path in published for file in entry.references])] or entries
+
+        shipped[path] = entries[0].image
+
+    return shipped
+
 # The layers of a publish, from the one that changes least to the one that
-# changes with every build. Stacked in this order they give the publish
-# directory.
+# changes with every build. Stacked in this order they give the publish.
 _LAYERS = ["runtime", "third_party", "first_party", "app"]
 
 def _dependency_layers(transitive_runtime_deps, runtime_pack_info, ready_to_run = _NO_READY_TO_RUN):
     """The layer of each dependency's files, keyed by path.
 
-    A ReadyToRun image takes the layer of the assembly it replaces. A file
-    missing from it, such as the binary's own assembly, a composite image or
-    one generated for the publish, belongs to `app`.
+    An image takes the layer of the assembly it replaces. Anything missing,
+    such as the binary's own assembly or a composite image, belongs to `app`.
     """
     layers = {}
 
@@ -487,41 +785,21 @@ def _dependency_layers(transitive_runtime_deps, runtime_pack_info, ready_to_run 
 
     return layers
 
-def _publish_entries(layout, ready_to_run = _NO_READY_TO_RUN):
-    """The file each publish path holds.
-
-    Keyed by path because the binary's own assembly arrives twice, as the main
-    DLL and again among the assemblies to publish. A ReadyToRun image takes the
-    place of its assembly.
-    """
-    entries = {path: ready_to_run.replace.get(file.path, file) for (path, file) in layout}
-
-    for file in ready_to_run.extra:
-        entries[file.basename] = file
-
-    return entries
-
 def _runfiles_entries(ctx, executable, data, beside = []):
-    """The runfiles tree beside a publish's executable, as Bazel lays it out.
+    """The runfiles tree a layer carries for the publish's executable.
 
-    The runfiles library looks for `<executable>.runfiles` beside the running
-    executable, and resolves repository names through the `_repo_mapping` at
-    its top. Bazel lays out that tree for the publish itself, but a layer has
-    to carry its own, so it holds what Bazel's does: every runfile at its
-    rlocation path, the executable included, and a repository mapping both
-    there and beside the executable. The mapping is the binary's, as a rule
-    cannot reach its own; its extra rows only name repositories the tree does
-    not hold.
+    Laid out as Bazel lays it out beside an executable: every runfile at its
+    rlocation path, the executable included, and the binary's repository
+    mapping both at the top of the tree and beside the executable.
 
     Args:
         ctx: The rule context.
-        executable: The published executable the library starts from.
+        executable: The published executable.
         data: The data files the publish carries as runfiles.
-        beside: The (path, file) pairs the publish also carries as runfiles
-            beside the executable, each file the source of the copy there.
+        beside: The (path, File) pairs also carried as runfiles beside the executable.
 
     Returns:
-        The runfiles paths, each with the file it holds.
+        The File at each path of the tree.
     """
     root = executable.basename + ".runfiles"
     here = paths.dirname(to_rlocation_path(ctx, executable))
@@ -531,7 +809,9 @@ def _runfiles_entries(ctx, executable, data, beside = []):
     for (path, file) in beside:
         entries["{}/{}/{}".format(root, here, path)] = file
 
-    repo_mapping = ctx.attr.binary[0][DefaultInfo].files_to_run.repo_mapping_manifest
+    # A rule cannot reach its own repository mapping; the binary's only adds
+    # rows for repositories the tree does not hold.
+    repo_mapping = _binary(ctx)[DefaultInfo].files_to_run.repo_mapping_manifest
     if repo_mapping:
         entries[root + "/_repo_mapping"] = repo_mapping
         entries[executable.basename + ".repo_mapping"] = repo_mapping
@@ -541,21 +821,17 @@ def _runfiles_entries(ctx, executable, data, beside = []):
 def _publish_layers(ctx, entries, dependency_layers):
     """Lays out each layer of a publish as a directory of its own.
 
-    A directory lands wherever a packaging rule puts it, while files under
-    `<name>/publish/<rid>` keep that prefix unless every rule strips it.
-
-    A layer is copied from the files the publish copies rather than from the
-    publish directory, so that it depends only on its own files. Its script
-    lists them sorted by path, so that it changes only when they do, not when
-    a dependency elsewhere in the graph reorders them.
+    A layer is copied from the publish's sources rather than from the publish
+    directory, so that it depends only on its own files, and its script lists
+    them sorted by path, so that it changes only when they do.
 
     Args:
         ctx: The rule context.
-        entries: The file each path in the layers holds.
+        entries: The File at each path of the layers.
         dependency_layers: The layer of each dependency's files, by path.
 
     Returns:
-        The directory of each layer, as its `<layer>_layer` output group.
+        The directory of each layer, keyed by its `<layer>_layer` output group.
     """
     layers = {layer: [] for layer in _LAYERS}
 
@@ -565,11 +841,11 @@ def _publish_layers(ctx, entries, dependency_layers):
 
     output_groups = {}
 
-    # One action per layer, which runs only when its output group is asked for.
+    # One action per layer, which only runs when its output group is asked for.
     for (layer, copies) in layers.items():
         directory = ctx.actions.declare_directory("{}/layers/{}".format(ctx.label.name, layer))
 
-        _run_copy_script(
+        run_copy_script(
             ctx,
             copies,
             "layer_" + layer,
@@ -582,546 +858,111 @@ def _publish_layers(ctx, entries, dependency_layers):
 
     return output_groups
 
-def _ready_to_run_references(binary_info, assembly_files):
-    """What crossgen2 resolves each published assembly against, besides the framework.
-
-    Handing every compilation the whole publish would make each image depend
-    on every assembly, so that changing the application recompiled all of its
-    dependencies. An assembly sees what it can reference instead:
-
-    * an assembly from a NuGet package, every package's assemblies, since a
-      package can reference one its metadata never declares. That set changes
-      only with the lock file;
-    * a library built here, those and its own dependencies' assemblies;
-    * the application, everything.
-
-    Each list is sorted, so that the order of the dependency graph cannot
-    change a command line.
-
-    Returns:
-        The references of each published assembly, keyed by its path.
-    """
-    published = {lib.path: lib for lib in [binary_info.dll] + assembly_files.libs}
-
-    def published_libs(deps):
-        return [lib for dep in deps for lib in dep.libs if lib.path in published]
-
-    def sorted_unique(files):
-        by_path = {file.path: file for file in files}
-        return [by_path[path] for path in sorted(by_path)]
-
-    everything = sorted_unique(published.values())
-    references = {path: everything for path in published}
-    packages = published_libs([dep for dep in binary_info.transitive_runtime_deps if is_from_nuget_package(dep)])
-
-    for dep in binary_info.transitive_runtime_deps:
-        libs = published_libs([dep])
-
-        if not libs:
-            continue
-
-        visible = libs + packages
-        if not is_from_nuget_package(dep):
-            visible += published_libs(dep.deps.to_list())
-
-        visible = sorted_unique(visible)
-        for lib in libs:
-            references[lib.path] = visible
-
-    return references
-
-def _ready_to_run_images(ctx, binary_info, assembly_files, runtime_pack_files, runtime_identifier):
-    """Compiles the published assemblies to ReadyToRun.
-
-    crossgen2 cross-compiles, so the tool comes from the pack for the execution
-    platform while the target platform and the references come from the target.
-    """
-    crossgen2 = ctx.attr._crossgen2_pack[DotnetToolPackInfo]
-    (target_os, target_arch) = _native_target(runtime_identifier)
-
-    framework = [
-        lib
-        for runtime_pack in binary_info.runtime_pack_info.assembly_runtime_infos
-        for lib in runtime_pack.libs
-    ]
-    framework_paths = {lib.path: None for lib in framework}
-    framework_depset = depset(framework)
-
-    # Runtime pack assemblies already ship as ReadyToRun images, so only a
-    # composite image, which has to cover the framework, recompiles them.
-    # Either way the framework is there for crossgen2 to resolve against.
-    compiled = [binary_info.dll] + assembly_files.libs
-    if ctx.attr.ready_to_run_composite:
-        for pack in runtime_pack_files:
-            compiled.extend(pack.libs)
-
-    assemblies = {assembly.path: assembly for assembly in compiled}.values()
-    root = "{}/r2r/{}".format(ctx.label.name, runtime_identifier)
-
-    def common_args(references):
-        """The arguments every crossgen2 action here starts with.
-
-        The framework comes first, so that it takes precedence over a package
-        shipping an assembly of the same name.
-
-        The references alone run past any OS command line limit, so they always
-        go into a parameter file. Each action builds its own rather than sharing
-        one written ahead of time, because Bazel rewrites the paths inside a
-        parameter file it writes for a path-mapped action and cannot rewrite
-        those in a file that already exists.
-        """
-        args = ctx.actions.args()
-        args.add("--targetos:" + target_os)
-        args.add("--targetarch:" + target_arch)
-        args.add("-O")
-        args.add_all(framework, format_each = "-r:%s")
-        args.add_all([file for file in references if file.path not in framework_paths], format_each = "-r:%s")
-        args.set_param_file_format("multiline")
-        args.use_param_file("@%s", use_always = True)
-
-        return args
-
-    def inputs(references):
-        return depset(references, transitive = [framework_depset, crossgen2.files])
-
-    if ctx.attr.ready_to_run_composite:
-        image = ctx.actions.declare_file("{}/composite/{}.r2r.dll".format(
-            root,
-            ctx.attr.binary[0][DotnetAssemblyRuntimeInfo].name,
-        ))
-
-        components = {}
-        outputs = [image]
-
-        for assembly in assemblies:
-            component = ctx.actions.declare_file("{}/composite/{}".format(root, assembly.basename))
-            components[assembly.path] = component
-            outputs.append(component)
-
-        # One image covers every assembly, so it depends on all of them anyway.
-        args = common_args(assemblies)
-        args.add("--composite")
-        args.add(image, format = "--out:%s")
-        args.add_all(assemblies)
-
-        ctx.actions.run(
-            executable = crossgen2.tool,
-            arguments = [args],
-            inputs = inputs(assemblies),
-            outputs = outputs,
-            mnemonic = "Crossgen2Composite",
-            progress_message = "Compiling composite ReadyToRun image for %{label}",
-            execution_requirements = {"supports-path-mapping": "1"},
-        )
-
-        return struct(replace = components, extra = [image])
-
-    references = _ready_to_run_references(binary_info, assembly_files)
-    images = {}
-
-    for assembly in assemblies:
-        image = ctx.actions.declare_file("{}/{}".format(root, assembly.basename))
-        visible = references[assembly.path]
-        args = common_args(visible)
-        args.add(image, format = "--out:%s")
-        args.add(assembly)
-
-        ctx.actions.run(
-            executable = crossgen2.tool,
-            arguments = [args],
-            inputs = inputs(visible),
-            outputs = [image],
-            mnemonic = "Crossgen2",
-            progress_message = "Compiling %{input} to ReadyToRun",
-            execution_requirements = {"supports-path-mapping": "1"},
-        )
-
-        images[assembly.path] = image
-
-    return struct(replace = images, extra = [])
-
-def _run_copy_script(ctx, copies, suffix, mnemonic, progress_message, directory = None):
-    """Runs one action that puts every (source, destination) pair in place.
-
-    Args:
-        ctx: The rule context.
-        copies: The (source, destination) pairs to copy. A destination is a
-            File, or a path inside `directory` when one is given.
-        suffix: Distinguishes this script from the target's other copy scripts.
-        mnemonic: The action's mnemonic.
-        progress_message: The action's progress message.
-        directory: The directory to copy into, which is then the only output.
-
-    Returns:
-        The action's outputs.
-    """
-
-    # The script runs on the machine building the publish, not the one the
-    # publish is for. Those differ whenever a publish cross-compiles, and a
-    # Windows machine cannot run the shell script a Linux target would pick.
-    # The toolchain is resolved for the execution platform, so it is what knows
-    # which machine that is.
-    is_windows = get_toolchain(ctx).dotnetinfo.os == "windows"
-
-    if directory:
-        # Created even when nothing lands in it, because a remote worker does
-        # not create a declared directory.
-        outputs = [directory]
-        directories = [directory.path]
-        pairs = [(src, "{}/{}".format(directory.path, dst)) for (src, dst) in copies]
-    else:
-        outputs = [dst for (_, dst) in copies]
-        directories = []
-        pairs = [(src, dst.path) for (src, dst) in copies]
-
-    script = ctx.actions.declare_file("{}.{}.{}".format(ctx.label.name, suffix, "bat" if is_windows else "sh"))
-
-    ctx.actions.write(
-        output = script,
-        content = ("\r\n" if is_windows else "\n").join(_render_copy_script(pairs, is_windows, directories)),
-        is_executable = True,
-    )
-    ctx.actions.run(
-        executable = script,
-        inputs = depset([src for (src, _) in copies]),
-        outputs = outputs,
-        tools = [script],
-        mnemonic = mnemonic,
-        progress_message = progress_message,
-    )
-
-    return outputs
-
-def _copy_beside(ctx, executable, layout):
-    """Copies files into the directory holding `executable`.
-
-    Args:
-        ctx: The rule context.
-        executable: The published executable they sit beside.
-        layout: The (path, file) pairs to copy, each path relative to that
-            directory.
-
-    Returns:
-        The copied files.
-    """
-    copies = [
-        (file, ctx.actions.declare_file(path, sibling = executable))
-        for (path, file) in layout
-    ]
-    if not copies:
-        return []
-
-    return _run_copy_script(
-        ctx,
-        copies,
-        "sidecars",
-        "DotnetCopySidecars",
-        "Copying sidecars for %{label}",
-    )
-
-def _copy_to_publish(ctx, runtime_identifier, entries, binary_info):
-    root = "{}/publish/{}".format(ctx.label.name, runtime_identifier)
-
-    copies = [
-        (file, ctx.actions.declare_file("{}/{}".format(root, path)))
-        for (path, file) in entries.items()
-    ]
-
-    outputs = _run_copy_script(
-        ctx,
-        copies,
-        "copy",
-        "DotnetPublishCopy",
-        "Assembling publish output for %{label}",
-    )
-
-    return (ctx.actions.declare_file("{}/{}".format(root, binary_info.dll.basename)), outputs)
-
-def _create_shim_exe(ctx, apphost_pack_info, dll, runtime_identifier):
-    windows_constraint = ctx.attr._windows_constraint[platform_common.ConstraintValueInfo]
-
-    apphost = apphost_pack_info.apphost
-    output = ctx.actions.declare_file(paths.replace_extension(dll.basename, ".exe" if ctx.target_platform_has_constraint(windows_constraint) else ""), sibling = dll)
-
-    ctx.actions.run(
-        mnemonic = "DotnetApphostShim",
-        progress_message = "Creating apphost shim for %{label}",
-        executable = ctx.attr._apphost_shimmer.files_to_run,
-        arguments = [apphost.path, dll.path, output.path, runtime_identifier],
-        # The shim only records the assembly's path relative to itself.
-        # Depending on the assembly would tie the shim, and so the app layer,
-        # to the action copying the whole publish.
-        inputs = depset([apphost], transitive = [ctx.attr._apphost_shimmer.default_runfiles.files]),
-        tools = [ctx.attr._apphost_shimmer.files, ctx.attr._apphost_shimmer.default_runfiles.files],
-        outputs = [output],
-    )
-
-    return output
-
-def _generate_runtimeconfig(ctx, output, target_framework, project_sdk, is_self_contained, roll_forward_behavior, runtime_pack_info):
-    runtimeconfig_struct = generate_runtimeconfig(target_framework, project_sdk, is_self_contained, roll_forward_behavior, runtime_pack_info)
-
-    ctx.actions.write(
-        output = output,
-        content = json.encode(runtimeconfig_struct),
-    )
-
-def _generate_depsjson(
-        ctx,
-        output,
-        target_framework,
-        is_self_contained,
-        assembly_info,
-        transitive_runtime_deps,
-        runtime_pack_info):
-    depsjson_struct = generate_depsjson(ctx, target_framework, is_self_contained, assembly_info, transitive_runtime_deps, runtime_pack_info)
-
-    ctx.actions.write(
-        output = output,
-        content = json.encode(depsjson_struct),
-    )
-
-    return depsjson_struct
-
-def _publish_binary_impl(ctx):
-    assembly_compile_info = ctx.attr.binary[0][DotnetAssemblyCompileInfo]
-    assembly_runtime_info = ctx.attr.binary[0][DotnetAssemblyRuntimeInfo]
-    binary_info = ctx.attr.binary[0][DotnetBinaryInfo]
-    transitive_runtime_deps = binary_info.transitive_runtime_deps
-    target_framework = ctx.attr.target_framework
-    is_self_contained = ctx.attr.self_contained
-
-    if ctx.attr.ready_to_run_composite and not (ctx.attr.ready_to_run and is_self_contained):
-        fail("ready_to_run_composite requires ready_to_run and self_contained")
-
-    if ctx.attr.native_aot and ctx.attr.ready_to_run:
-        fail("native_aot cannot be combined with ready_to_run: it compiles ahead of time already")
-
-    assembly_name = assembly_runtime_info.name
-    runtime_pack_info = binary_info.runtime_pack_info if is_self_contained else None
-    runtime_identifier = ctx.attr.runtime_identifier if ctx.attr.runtime_identifier else binary_info.runtime_pack_info.runtime_identifier
-    roll_forward_behavior = ctx.attr.roll_forward_behavior
-
-    if ctx.attr.native_aot:
-        # Nothing managed survives into the output, so none of the publish
-        # layout below applies: no deps.json, no runtimeconfig, no apphost.
-        closure = _aot_closure(assembly_runtime_info, transitive_runtime_deps)
-        executable = _native_aot_executable(
-            ctx,
-            binary_info.dll,
-            closure,
-            runtime_identifier,
-            target_framework,
-        )
-
-        # A NativeAOT publish keeps nothing managed, but it still serves the
-        # same files, so the tree travels with the executable.
-        layout = [(file.basename, file) for file in closure.native + closure.appsetting_files] + [
-            (entry.publish_path, entry.file)
-            for entry in binary_info.static_web_files
-        ]
-        sidecars = _copy_beside(ctx, executable, layout)
-
-        # The runtime is compiled into the executable, so that layer is empty.
-        # The sidecars are runfiles too, and the layers copy them from their
-        # sources rather than from beside the executable.
-        output_groups = _publish_layers(
-            ctx,
-            dicts.add(
-                _publish_entries(layout),
-                {executable.basename: executable},
-                _runfiles_entries(ctx, executable, closure.data, beside = layout),
-            ),
-            _dependency_layers(transitive_runtime_deps, None),
-        )
-
-        return [
-            DefaultInfo(
-                executable = executable,
-                files = depset([executable] + sidecars),
-                runfiles = ctx.runfiles(files = sidecars + closure.data),
-            ),
-            OutputGroupInfo(**output_groups),
-        ]
-
-    depsjson = ctx.actions.declare_file("{}/publish/{}/{}.deps.json".format(ctx.label.name, runtime_identifier, assembly_name))
-    depsjson_struct = _generate_depsjson(
-        ctx,
-        depsjson,
-        target_framework,
-        is_self_contained,
-        assembly_runtime_info,
-        transitive_runtime_deps,
-        runtime_pack_info,
-    )
-
-    runtimeconfig = ctx.actions.declare_file("{}/publish/{}/{}.runtimeconfig.json".format(
-        ctx.label.name,
-        runtime_identifier,
-        assembly_name,
-    ))
-
-    _generate_runtimeconfig(
-        ctx,
-        runtimeconfig,
-        target_framework,
-        assembly_compile_info.project_sdk,
-        is_self_contained,
-        roll_forward_behavior,
-        runtime_pack_info,
-    )
-
-    assembly_files = collect_assembly_files(assembly_runtime_info, transitive_runtime_deps, depsjson_struct)
-    runtime_pack_files = _runtime_pack_files(runtime_pack_info, depsjson_struct)
-
-    layout = publish_layout(runtime_identifier, binary_info, assembly_files, runtime_pack_files, is_self_contained)
-
-    # Checked before the ReadyToRun and copy actions are declared, so a
-    # collision names the targets at fault instead of surfacing as conflicting
-    # actions on a path nobody wrote.
-    reject_conflicting_paths(layout, ctx.label)
-
-    ready_to_run = _NO_READY_TO_RUN
-
-    if ctx.attr.ready_to_run:
-        ready_to_run = _ready_to_run_images(
-            ctx,
-            binary_info,
-            assembly_files,
-            runtime_pack_files,
-            runtime_identifier,
-        )
-
-    entries = _publish_entries(layout, ready_to_run)
-
-    (main_dll, outputs) = _copy_to_publish(ctx, runtime_identifier, entries, binary_info)
-
-    apphost_shim = _create_shim_exe(ctx, binary_info.apphost_pack_info, main_dll, runtime_identifier)
-
-    output_groups = _publish_layers(
-        ctx,
-        dicts.add(
-            entries,
-            {file.basename: file for file in [apphost_shim, runtimeconfig, depsjson]},
-            _runfiles_entries(ctx, apphost_shim, assembly_files.data),
-        ),
-        _dependency_layers(transitive_runtime_deps, runtime_pack_info, ready_to_run),
-    )
-
-    return [
-        DefaultInfo(
-            executable = apphost_shim,
-            files = depset([apphost_shim, main_dll, runtimeconfig, depsjson] + outputs),
-            # Data files reach the publish as runfiles, not as files at a
-            # relative path: end users have to resolve them with the runfiles
-            # library, and package them with a rule that carries runfiles along
-            # (`include_runfiles` on rules_pkg's `pkg_tar`, for one). The
-            # layers carry the runfiles tree themselves.
-            runfiles = ctx.runfiles(files = assembly_files.data),
-        ),
-        OutputGroupInfo(**output_groups),
-    ]
-
-# The incoming transition on `binary` becomes an outgoing one here, which is
-# what lets the rule select on `runtime_identifier`. The file copying lives
-# here too: Bazel cannot forward an executable, so this rule has to create it.
+# A rule rather than only the macro: the incoming transition on `binary`
+# becomes an outgoing one here, which lets `runtime_identifier` be selected on,
+# and an executable cannot be forwarded, so the rule has to create it.
 _publish_binary = rule(
     _publish_binary_impl,
-    doc = """Publish a .Net binary.
-
-The publish is also split into the layers of a container image, each a
-directory in its `<layer>_layer` output group. Stacked in this order they give
-the publish directory:
-
-* `runtime`: the runtime pack of a self-contained publish, empty otherwise.
-* `third_party`: what the application's NuGet packages contribute.
-* `first_party`: the libraries built in this repository.
-* `app`: the application's assembly, apphost, `deps.json`,
-  `runtimeconfig.json`, app settings and static web assets.
-
-Together they also hold the runfiles tree Bazel lays out beside the
-executable, each data file in the layer of the target it belongs to.""",
+    doc = "Publishes a .NET binary. See `publish_binary`.",
     # Read by the C/C++ toolchain a NativeAOT publish links with.
     fragments = ["cpp"],
     attrs = {
         "binary": attr.label(
-            doc = "The .Net binary that is being published",
-            providers = [DotnetBinaryInfo],
-            cfg = tfm_transition,
+            doc = "The .NET binary to publish.",
+            # The `native_tools` branch carries only the compiler.
+            providers = [[DotnetBinaryInfo], [DotnetNativeToolsInfo]],
+            cfg = publish_binary_transition,
             mandatory = True,
         ),
         "self_contained": attr.bool(
-            doc = """
-            Whether the binary should be self-contained.
-            
-            If true, the binary will be published as a self-contained but you need to provide
-            a runtime pack in the `runtime_packs` attribute. At some point the rules might
-            resolve the runtime pack automatically.
+            doc = """Ship the .NET runtime with the application.
 
-            If false, the binary will be published as a non-self-contained. That means that to be
-            able to run the binary you need to have a .Net runtime installed on the host system.
-            """,
+A framework-dependent publish, the default, needs a matching .NET runtime
+installed on the machine it runs on. A self-contained one carries the runtime
+for `runtime_identifier` and runs without one.""",
             default = False,
         ),
         "target_framework": attr.string(
-            doc = "The target framework that should be published",
+            doc = "The target framework to publish for, such as `net10.0`.",
             mandatory = True,
         ),
         "runtime_identifier": attr.string(
-            doc = "The runtime identifier that is being targeted. " +
-                  "See https://docs.microsoft.com/en-us/dotnet/core/rid-catalog",
+            doc = "The runtime identifier to publish for, such as `linux-x64`. Defaults to the platform " +
+                  "being built for. See https://learn.microsoft.com/en-us/dotnet/core/rid-catalog",
             mandatory = False,
         ),
+        "runtime_identifier_from_platform": attr.bool(
+            doc = "Set by the `publish_binary` macro when it fills in `runtime_identifier` from the target platform.",
+            default = False,
+        ),
         "roll_forward_behavior": attr.string(
-            doc = "The roll forward behavior that should be used: https://learn.microsoft.com/en-us/dotnet/core/versions/selection#control-roll-forward-behavior",
+            doc = "Which installed runtime a framework-dependent publish may run on: " +
+                  "https://learn.microsoft.com/en-us/dotnet/core/versions/selection#control-roll-forward-behavior",
             default = "Minor",
             values = ["Minor", "Major", "LatestPatch", "LatestMinor", "LatestMajor", "Disable"],
         ),
         "ready_to_run": attr.bool(
             doc = """Compile the published assemblies to ReadyToRun.
 
-ReadyToRun embeds native code alongside the IL so the JIT has less to do at
-startup. The published file set is unchanged: each assembly is replaced by its
-compiled image.""",
+ReadyToRun adds native code alongside the IL so the JIT has less to do at
+startup. The published files keep their names; each assembly is replaced by
+its compiled image.""",
             default = False,
         ),
         "ready_to_run_composite": attr.bool(
             doc = """Compile a single composite ReadyToRun image.
 
-One image covers every assembly, which lets crossgen2 inline across assembly
-boundaries. Requires `ready_to_run` and `self_contained`, because the framework
-has to be part of the image.""",
+One image covers every assembly, framework included, which lets code be
+inlined across assembly boundaries. Requires `ready_to_run` and
+`self_contained`.""",
             default = False,
         ),
         "native_aot": attr.bool(
             doc = """Compile the publish ahead of time to a native executable.
 
-The output is a single self-contained binary with no IL and no JIT, so the
-managed publish layout does not apply: `deps.json`, `runtimeconfig.json` and
-the apphost shim are all absent. Implies trimming, and needs a registered
-C/C++ toolchain to link with.""",
+The output is one self-contained executable with no IL and no JIT, so there is
+no `deps.json`, `runtimeconfig.json` or apphost; native libraries, app
+settings, content files and static web assets still sit beside it. Shared
+frameworks beyond Microsoft.NETCore.App, such as ASP.NET Core, are compiled in
+from their runtime packs, which `strict_framework_references` picks as for a
+self-contained publish. Implies trimming. Needs a C/C++ toolchain registered
+for the target platform, and a binary built for .NET 10 or later. Cannot be
+combined with `ready_to_run` or `single_file`.""",
             default = False,
         ),
-        "_ilcompiler_pack": attr.label(
-            doc = """The ILCompiler pack to compile native code with.
+        "single_file": attr.bool(
+            doc = """Bundle the application, its managed dependencies and the runtime into a single executable.
 
-Selected by the execution platform rather than the target: ilc
-cross-compiles, so what matters is the machine it runs on.""",
-            cfg = "exec",
-            default = Label("//dotnet/private:ilcompiler_pack"),
+Mirrors MSBuild's `<PublishSingleFile>true</PublishSingleFile>`. Requires
+`self_contained`. App settings, content files, static web assets and (unless
+`include_native_libraries_for_self_extract` is set) native libraries stay
+beside the executable.""",
+            default = False,
         ),
-        "_nativeaot_pack": attr.label(
-            doc = "The framework a NativeAOT publish compiles and links against.",
-            cfg = nativeaot_pack_transition,
-            default = Label("//dotnet/private/sdk/nativeaot_packs:nativeaot_pack"),
-        ),
-        "_crossgen2_pack": attr.label(
-            doc = """The crossgen2 pack to compile ReadyToRun images with.
+        "include_native_libraries_for_self_extract": attr.bool(
+            doc = """Bundle native libraries too, extracted to disk at startup.
 
-Selected by the execution platform rather than the target: crossgen2
-cross-compiles, so what matters is the machine it runs on.""",
-            cfg = "exec",
-            default = Label("//dotnet/private:crossgen2_pack"),
+Mirrors MSBuild's `<IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>`.
+Requires `single_file`.""",
+            default = False,
+        ),
+        "enable_compression_in_single_file": attr.bool(
+            doc = """Compress the files bundled into a single-file executable.
+
+Mirrors MSBuild's `<EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>`.
+Requires `single_file`.""",
+            default = False,
+        ),
+        "strict_framework_references": attr.bool(
+            doc = """Whether a self-contained, ReadyToRun or NativeAOT publish only takes the runtime packs of the shared frameworks its binary references itself.
+
+`True` takes only those, and fails when a dependency references another shared
+framework. `False` takes those of the binary's dependencies too, as MSBuild
+does unless `DisableTransitiveFrameworkReferences` is set, at the cost of
+fetching the runtime packs of every shared framework. Unset, it follows
+`--@rules_dotnet//dotnet/settings:strict_framework_references`, which is true
+by default.""",
+            default = True,
         ),
         "_apphost_shimmer": attr.label(
             providers = [DotnetAssemblyCompileInfo, DotnetAssemblyRuntimeInfo],
@@ -1129,30 +970,26 @@ cross-compiles, so what matters is the machine it runs on.""",
             default = "//dotnet/private/tools/apphost_shimmer:apphost_shimmer",
             cfg = "exec",
         ),
-        "_windows_constraint": attr.label(default = "@platforms//os:windows"),
     },
-    toolchains = [
-        "//dotnet:toolchain_type",
-        # Only a NativeAOT publish links native code, so a build that never
-        # asks for one does not need a C/C++ toolchain registered.
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
-    ],
+    toolchains = ["//dotnet/toolchain:toolchain_type"],
     executable = True,
     cfg = tfm_transition,
 )
 
-# Settings that only describe a .NET application running on a .NET host, and so
-# mean nothing once the target is a browser.
+# Settings that mean nothing for an application running in a browser.
 _NOT_FOR_WASM = [
     "self_contained",
     "ready_to_run",
     "ready_to_run_composite",
     "native_aot",
+    "single_file",
+    "include_native_libraries_for_self_extract",
+    "enable_compression_in_single_file",
     "roll_forward_behavior",
+    "strict_framework_references",
 ]
 
-# The reverse: settings only a WebAssembly publish has. Naming them once means
-# the rejection below and the macro's own attributes cannot disagree.
+# Settings only a WebAssembly publish has, declared on the macro itself.
 _WASM_ONLY_ATTRS = {
     "trim_mode": attr.string(
         doc = TRIM_MODE_DOC,
@@ -1169,8 +1006,14 @@ _WASM_ONLY_ATTRS = {
     ),
 }
 
-# The runtime identifier of the platform being built for. Resolved here because
-# the TFM/RID transition cannot see the target platform.
+# The flag, for a publish that does not set `strict_framework_references`
+# itself. Resolved here because an unset attribute only reaches the macro.
+_STRICT_FRAMEWORK_REFERENCES = select({
+    "@rules_dotnet//dotnet/private/rules/publish_binary:strict_framework_references_off": False,
+    "//conditions:default": True,
+})
+
+# Resolved here because the TFM/RID transition cannot see the target platform.
 _TARGET_RID = select({
     "@rules_dotnet//dotnet/private:linux-arm64": "linux-arm64",
     "@rules_dotnet//dotnet/private:linux-x64": "linux-x64",
@@ -1187,19 +1030,17 @@ def _publish_binary_macro_impl(name, **kwargs):
 
     rid = kwargs.get("runtime_identifier", None)
 
-    # `runtime_identifier` stays configurable so that cross-compiling can
-    # resolve it per platform, which means it cannot also choose the kind of
-    # publish. Only the rendering of the value can be inspected here, because a
-    # configurable attribute arrives as a `select`.
+    # `runtime_identifier` stays configurable so that cross-compiling can pick
+    # it per platform, so it cannot also pick the kind of publish. A `select`
+    # can only be inspected through its rendering.
     if rid != None and WASM_RID in str(rid):
         fail(
             "{}: a browser publish is selected with `wasm = True`, not with ".format(name) +
             "`runtime_identifier = \"{}\"`.".format(WASM_RID),
         )
 
-    # By truthiness, unlike the inherited attributes below: an attribute the
-    # macro declares itself arrives as its type's zero value when unset, not as
-    # None.
+    # By truthiness: an attribute the macro declares itself arrives as its
+    # type's zero value when unset, not as None.
     for attribute in _WASM_ONLY_ATTRS:
         if kwargs.pop(attribute, None):
             fail(
@@ -1209,14 +1050,18 @@ def _publish_binary_macro_impl(name, **kwargs):
 
     if rid == None:
         kwargs["runtime_identifier"] = _TARGET_RID
+        kwargs["runtime_identifier_from_platform"] = True
+
+    if kwargs.get("strict_framework_references", None) == None:
+        kwargs["strict_framework_references"] = _STRICT_FRAMEWORK_REFERENCES
 
     _publish_binary(name = name, **kwargs)
 
 def _publish_wasm(name, kwargs):
     """Hands a browser publish to the rule that builds a static site."""
     for attribute in _NOT_FOR_WASM:
-        # Against None rather than by truthiness: an inherited attribute the
-        # user did not set arrives as None, and False is a value they did set.
+        # Against None: an inherited attribute the user did not set arrives as
+        # None, and False is a value they did set.
         if kwargs.pop(attribute, None) != None:
             fail(
                 "{}: `{}` does not apply to a WebAssembly publish.\n".format(name, attribute) +
@@ -1226,8 +1071,7 @@ def _publish_wasm(name, kwargs):
 
     kwargs.pop("runtime_identifier", None)
 
-    # Unset attributes are dropped so that the rule's own defaults apply: an
-    # inherited one arrives as None and a declared one as its type's zero value.
+    # Unset attributes are dropped so that the rule's own defaults apply.
     blazor_wasm_publish(name = name, **{
         key: value
         for (key, value) in kwargs.items()
@@ -1235,8 +1079,35 @@ def _publish_wasm(name, kwargs):
     })
 
 publish_binary = macro(
+    doc = """Publishes a .NET binary for deployment, as `dotnet publish` does.
+
+By default the publish is framework-dependent: a directory holding the
+application, its dependencies and an executable that starts it on an installed
+.NET runtime. `self_contained` ships the runtime too, `single_file` bundles
+everything into one executable, `native_aot` compiles it ahead of time to
+native code, `ready_to_run` precompiles the assemblies to shorten startup, and
+`wasm` publishes a Blazor WebAssembly application as a static site.
+
+Data files are carried as runfiles; resolve them with the runfiles library.
+
+Except for `wasm`, the publish is also split into the layers of a container
+image, each a directory in its `<layer>_layer` output group. Stacked in this
+order they give the publish directory:
+
+* `runtime`: the runtime of a self-contained publish, empty otherwise.
+* `third_party`: what the application's NuGet packages contribute.
+* `first_party`: the libraries built in this repository.
+* `app`: the application's assembly, executable, `deps.json`,
+  `runtimeconfig.json`, app settings and static web assets.
+
+Together they also hold the runfiles tree beside the executable, each data
+file in the layer of the target it belongs to.
+
+A .NET Framework binary is published as its output directory, without PDBs.""",
     inherit_attrs = _publish_binary,
     attrs = dicts.add(_WASM_ONLY_ATTRS, {
+        # Set by the macro itself.
+        "runtime_identifier_from_platform": None,
         "wasm": attr.bool(
             doc = """Publish a Blazor WebAssembly application as a static site.
 

@@ -13,10 +13,14 @@ load(
 )
 load("//dotnet/private/rules/common:attrs.bzl", "FSHARP_LIBRARY_COMMON_ATTRS")
 load("//dotnet/private/rules/common:library.bzl", "build_library")
+load("//dotnet/private/rules/common:resx.bzl", "split_resources")
+load("//dotnet/private/rules/content_files:content_files.bzl", "resolve_content_file_mappings")
 load("//dotnet/private/rules/fsharp/actions:fsharp_assembly.bzl", "AssemblyAction")
+load("//dotnet/private/sdk:packs.bzl", "resolve_framework_references")
 load("//dotnet/private/transitions:tfm_transition.bzl", "tfm_transition")
 
 def _compile_action(ctx, tfm, toolchain):
+    resources = split_resources(ctx)
     return AssemblyAction(
         ctx.actions,
         get_compiler_wrapper(ctx),
@@ -32,16 +36,19 @@ def _compile_action(ctx, tfm, toolchain):
         keyfile = ctx.file.keyfile,
         # MSBuild passes no --langversion for F#; fsc then defaults to latest.
         langversion = ctx.attr.langversion,
-        resources = ctx.files.resources,
+        resources = resources.files,
+        resx = resources.resx,
         srcs = ctx.files.srcs,
         data = ctx.files.data,
         appsetting_files = [],
+        content_file_mappings = resolve_content_file_mappings(ctx.attr.content_files, ctx.label),
         compile_data = ctx.files.compile_data,
         out = ctx.attr.out,
         target = "library",
         target_name = ctx.attr.name,
         target_framework = tfm,
         version = ctx.attr.version,
+        user_secrets_id = ctx.attr.user_secrets_id,
         toolchain = toolchain,
         strict_deps = toolchain.strict_deps[BuildSettingInfo].value,
         generate_documentation_file = ctx.attr.generate_documentation_file,
@@ -52,6 +59,7 @@ def _compile_action(ctx, tfm, toolchain):
         nowarn = ctx.attr.nowarn,
         nullable = ctx.attr.nullable,
         project_sdk = ctx.attr.project_sdk,
+        frameworks = resolve_framework_references(ctx.attr.project_sdk, getattr(ctx.attr, "framework_references", [])),
         compiler_options = ctx.attr.compiler_options,
         is_windows = targets_windows(ctx),
     )
@@ -61,9 +69,9 @@ def _library_impl(ctx):
 
 fsharp_library = rule(
     _library_impl,
-    doc = "Compile a F# DLL",
+    doc = "Compiles an F# library.",
     attrs = FSHARP_LIBRARY_COMMON_ATTRS,
     executable = False,
-    toolchains = ["//dotnet:toolchain_type"],
+    toolchains = ["//dotnet/toolchain:toolchain_type"],
     cfg = tfm_transition,
 )

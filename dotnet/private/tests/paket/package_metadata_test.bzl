@@ -1,17 +1,21 @@
 """Tests for reading the metadata files that ship inside a `.nupkg`."""
 
+load("@bazel_skylib//lib:sets.bzl", "sets")
 load("@bazel_skylib//lib:unittest.bzl", "asserts", "unittest")
 load(
     "//dotnet/private:common.bzl",
+    "FRAMEWORK_COMPATIBILITY",
+    "TRANSITIVE_FRAMEWORK_COMPATIBILITY",
     "get_nearest_compatible_target_framework",
     "nuget_framework_to_tfm",
 )
 load("//dotnet/private:xml.bzl", "xml")
-load("//dotnet/private/rules/nuget:package.bzl", "deps_by_tfm")
+load("//dotnet/private/rules/nuget:package.bzl", "deps_by_tfm", "framework_references_by_tfm")
 load(
     "//dotnet/private/rules/nuget:package_metadata.bzl",
     "parse_dotnet_tool_settings",
     "parse_framework_list",
+    "parse_framework_list_metadata",
     "parse_nuspec",
     "parse_package_overrides",
 )
@@ -56,6 +60,35 @@ _TOOL_NUSPEC = """\
     </packageTypes>
   </metadata>
 </package>
+"""
+
+_FRAMEWORK_REFERENCES_NUSPEC = """\
+<package>
+  <metadata>
+    <id>WpfControls</id>
+    <frameworkReferences>
+      <group targetFramework="net6.0-windows7.0">
+        <frameworkReference name="Microsoft.WindowsDesktop.App.WPF" />
+      </group>
+      <group targetFramework=".NETCoreApp3.1">
+        <frameworkReference name="Microsoft.WindowsDesktop.App.WPF" />
+        <frameworkReference name="Microsoft.AspNetCore.App" />
+      </group>
+      <group targetFramework="net8.0-android34.0">
+        <frameworkReference name="Microsoft.Android" />
+      </group>
+    </frameworkReferences>
+  </metadata>
+</package>
+"""
+
+_WINDOWSDESKTOP_FRAMEWORK_LIST = """\
+<FileList TargetFrameworkIdentifier=".NETCoreApp" FrameworkName="Microsoft.WindowsDesktop.App">
+  <File Type="Analyzer" Path="analyzers/dotnet/cs/System.Windows.Forms.Analyzers.CSharp.dll" Language="cs" AssemblyName="System.Windows.Forms.Analyzers.CSharp" AssemblyVersion="10.0.15.0" FileVersion="10.0.1526.53008" Profile="WindowsForms" />
+  <File Type="Managed" Path="ref/net10.0/System.Drawing.dll" AssemblyName="System.Drawing" AssemblyVersion="10.0.0.0" FileVersion="10.0.1526.53008" Profile="WindowsForms" />
+  <File Type="Managed" Path="ref/net10.0/System.Drawing.Common.dll" AssemblyName="System.Drawing.Common" AssemblyVersion="10.0.0.0" FileVersion="10.0.1526.53008" Profile="WindowsForms;WPF" />
+  <File Type="Managed" Path="ref/net10.0/WindowsFormsIntegration.dll" AssemblyName="WindowsFormsIntegration" AssemblyVersion="10.0.0.0" FileVersion="10.0.1526.53008" />
+</FileList>
 """
 
 _LEGACY_NUSPEC = """\
@@ -135,6 +168,10 @@ _NUNITLITE_DEPS = {
     "netstandard1.6": [],
     "netstandard2.0": ["NUnit", "NETStandard.Library"],
     "netstandard2.1": ["NUnit", "NETStandard.Library"],
+} | {
+    # Declared ahead of their release, they take the newest group too.
+    "net{}.0".format(major): ["NUnit"]
+    for major in range(11, 21)
 }
 
 _TFMS = {
@@ -194,6 +231,17 @@ def _parse_nuspec_test_impl(ctx):
         "groups for unsupported frameworks are dropped",
     )
 
+    asserts.equals(env, {}, nuspec.framework_reference_groups, "a package without framework references has none")
+    asserts.equals(
+        env,
+        {
+            "net6.0-windows": ["Microsoft.WindowsDesktop.App.WPF"],
+            "netcoreapp3.1": ["Microsoft.WindowsDesktop.App.WPF", "Microsoft.AspNetCore.App"],
+        },
+        parse_nuspec(_FRAMEWORK_REFERENCES_NUSPEC).framework_reference_groups,
+        "groups for unsupported frameworks are dropped",
+    )
+
     asserts.true(env, parse_nuspec(_TOOL_NUSPEC).is_dotnet_tool)
     asserts.equals(
         env,
@@ -206,27 +254,78 @@ def _parse_nuspec_test_impl(ctx):
 
 _parse_nuspec_test = unittest.make(_parse_nuspec_test_impl)
 
+def _selected(env, deps, tfm):
+    """What a select over `deps` gives a configuration for `tfm`, as Bazel picks it.
+
+    A `tfm_*` condition holds where every framework it is compatible with is,
+    and of the conditions that hold, the one whose frameworks include all the
+    others' wins. Any other outcome is an ambiguous select, which fails.
+    """
+    compatible = TRANSITIVE_FRAMEWORK_COMPATIBILITY[tfm]
+    holding = [
+        condition.split(":tfm_")[1]
+        for condition in deps
+        if ":tfm_" in condition and sets.is_subset(TRANSITIVE_FRAMEWORK_COMPATIBILITY[condition.split(":tfm_")[1]], compatible)
+    ]
+    if not holding:
+        return deps["//conditions:default"]
+
+    winners = [
+        framework
+        for framework in holding
+        if all([sets.is_subset(TRANSITIVE_FRAMEWORK_COMPATIBILITY[other], TRANSITIVE_FRAMEWORK_COMPATIBILITY[framework]) for other in holding])
+    ]
+    asserts.equals(env, 1, len(winners), "one branch wins for {} among {}".format(tfm, holding))
+
+    return deps[str(Label("//dotnet:tfm_{}".format(winners[0])))]
+
 def _deps_by_tfm_test_impl(ctx):
     env = unittest.begin(ctx)
     packages = {"netstandard.library": "netstandard.library", "nunit": "nunit"}
 
     actual = deps_by_tfm(parse_nuspec(_NUSPEC).dependency_groups, packages)
 
+    # Every framework gets what its nearest group says, though most have no
+    # branch of their own.
+    for (tfm, ids) in _NUNITLITE_DEPS.items():
+        asserts.equals(env, ["//{}".format(id.lower()) for id in ids], _selected(env, actual, tfm), tfm)
+
     asserts.equals(
         env,
-        {
-            "@rules_dotnet//dotnet:tfm_{}".format(tfm): [
-                "//{}".format(id.lower())
-                for id in ids
-            ]
-            for (tfm, ids) in _NUNITLITE_DEPS.items()
-        },
-        {
-            condition: labels
-            for (condition, labels) in actual.items()
-            if condition != "//conditions:default"
-        },
+        sorted([
+            # The first of a family, and those bridging to .NET Standard.
+            "net11",
+            "net451",
+            "net46",
+            "net461",
+            "netcoreapp2.0",
+            "netcoreapp3.0",
+            "netstandard",
+            # Where the nearest group changes.
+            "net35",
+            "net45",
+            "netcoreapp3.1",
+            "netstandard2.0",
+        ]),
+        sorted([condition.split(":tfm_")[1] for condition in actual if ":tfm_" in condition]),
+        "the frameworks that resolve unlike their only predecessor",
     )
+
+    # Groups that change along the line, and frameworks that resolve to
+    # nothing in between, keep their branches.
+    shifting = deps_by_tfm(
+        {
+            "net462": [],
+            "net6.0": ["A"],
+            "net8.0": ["A", "B"],
+            "netstandard2.0": ["C"],
+        },
+        {"a": "a", "b": "b", "c": "c"},
+    )
+    for tfm in FRAMEWORK_COMPATIBILITY:
+        nearest = get_nearest_compatible_target_framework(tfm, ["net462", "net6.0", "net8.0", "netstandard2.0"])
+        expected = {None: [], "net462": [], "net6.0": ["//a"], "net8.0": ["//a", "//b"], "netstandard2.0": ["//c"]}[nearest]
+        asserts.equals(env, expected, _selected(env, shifting, tfm), tfm)
 
     asserts.equals(
         env,
@@ -245,6 +344,34 @@ def _deps_by_tfm_test_impl(ctx):
     return unittest.end(env)
 
 _deps_by_tfm_test = unittest.make(_deps_by_tfm_test_impl)
+
+def _framework_references_by_tfm_test_impl(ctx):
+    env = unittest.begin(ctx)
+
+    actual = framework_references_by_tfm(parse_nuspec(_FRAMEWORK_REFERENCES_NUSPEC).framework_reference_groups)
+
+    # Every framework gets its nearest group, without ambiguous select branches.
+    for (tfm, expected) in {
+        "net8.0-windows": ["Microsoft.WindowsDesktop.App.WPF"],
+        "net6.0-windows": ["Microsoft.WindowsDesktop.App.WPF"],
+        "net5.0-windows": ["Microsoft.WindowsDesktop.App.WPF", "Microsoft.AspNetCore.App"],
+        "net8.0": ["Microsoft.WindowsDesktop.App.WPF", "Microsoft.AspNetCore.App"],
+        "netcoreapp3.1": ["Microsoft.WindowsDesktop.App.WPF", "Microsoft.AspNetCore.App"],
+        "netcoreapp3.0": [],
+        "net48": [],
+    }.items():
+        asserts.equals(env, expected, _selected(env, actual, tfm), tfm)
+
+    asserts.equals(env, {"//conditions:default": []}, framework_references_by_tfm({}))
+
+    # Without a Windows specific group, Windows specific frameworks need no branches.
+    plain = framework_references_by_tfm({"net6.0": ["Microsoft.AspNetCore.App"]})
+    asserts.equals(env, [], [condition for condition in plain if "-windows" in condition])
+    asserts.equals(env, ["Microsoft.AspNetCore.App"], _selected(env, plain, "net9.0-windows"))
+
+    return unittest.end(env)
+
+_framework_references_by_tfm_test = unittest.make(_framework_references_by_tfm_test_impl)
 
 def _framework_test_impl(ctx):
     env = unittest.begin(ctx)
@@ -283,6 +410,20 @@ def _package_files_test_impl(ctx):
         parse_framework_list(_FRAMEWORK_LIST),
         "only managed assemblies are part of the framework list",
     )
+    metadata = parse_framework_list_metadata(_WINDOWSDESKTOP_FRAMEWORK_LIST)
+    asserts.equals(
+        env,
+        {"system.drawing": "WindowsForms", "system.drawing.common": "WindowsForms;WPF"},
+        metadata.profiles,
+        "an assembly in no profile is only part of the whole framework",
+    )
+    asserts.equals(env, "10.0.1526.53008", metadata.file_versions["system.drawing"])
+    asserts.equals(
+        env,
+        {"analyzers/dotnet/cs/System.Windows.Forms.Analyzers.CSharp.dll": "WindowsForms"},
+        metadata.analyzer_profiles,
+    )
+
     asserts.equals(
         env,
         {"microsoft.csharp": "4.4.0", "microsoft.win32.primitives": "4.3.0"},
@@ -302,6 +443,7 @@ def package_metadata_test_suite(name):
     unittest.suite(
         name,
         _deps_by_tfm_test,
+        _framework_references_by_tfm_test,
         _framework_test,
         _package_files_test,
         _parse_nuspec_test,

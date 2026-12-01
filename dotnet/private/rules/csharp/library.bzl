@@ -10,14 +10,20 @@ load(
     "get_csharp_compiler_worker",
     "get_toolchain",
     "is_debug",
+    "resolve_enable_net_analyzers",
+    "resolve_enforce_code_style_in_build",
     "targets_windows",
 )
 load("//dotnet/private/rules/common:attrs.bzl", "CSHARP_LIBRARY_COMMON_ATTRS")
 load("//dotnet/private/rules/common:library.bzl", "build_library")
+load("//dotnet/private/rules/common:resx.bzl", "split_resources")
+load("//dotnet/private/rules/content_files:content_files.bzl", "resolve_content_file_mappings")
 load("//dotnet/private/rules/csharp/actions:csharp_assembly.bzl", "AssemblyAction")
+load("//dotnet/private/sdk:packs.bzl", "resolve_framework_references")
 load("//dotnet/private/transitions:tfm_transition.bzl", "tfm_transition")
 
 def _compile_action(ctx, tfm, toolchain):
+    resources = split_resources(ctx)
     return AssemblyAction(
         ctx.actions,
         get_compiler_wrapper(ctx),
@@ -28,21 +34,25 @@ def _compile_action(ctx, tfm, toolchain):
         embed_sources = ctx.attr.embed_sources,
         defines = ctx.attr.defines,
         deps = ctx.attr.deps,
+        analyzer_runtime_deps = ctx.attr.analyzer_runtime_deps,
         exports = ctx.attr.exports,
         targeting_pack = ctx.attr._targeting_pack[0],
         internals_visible_to = ctx.attr.internals_visible_to,
         keyfile = ctx.file.keyfile,
         langversion = ctx.attr.langversion if ctx.attr.langversion != "" else default_csharp_lang_version(tfm, toolchain.dotnetinfo.csharp_default_version),
-        resources = ctx.files.resources,
+        resources = resources.files,
+        resx = resources.resx,
         srcs = ctx.files.srcs,
         data = ctx.files.data,
         appsetting_files = [],
+        content_file_mappings = resolve_content_file_mappings(ctx.attr.content_files, ctx.label),
         compile_data = ctx.files.compile_data,
         out = ctx.attr.out,
         target = "library",
         target_name = ctx.attr.name,
         target_framework = tfm,
         version = ctx.attr.version,
+        user_secrets_id = ctx.attr.user_secrets_id,
         toolchain = toolchain,
         strict_deps = toolchain.strict_deps[BuildSettingInfo].value,
         generate_documentation_file = ctx.attr.generate_documentation_file,
@@ -54,16 +64,28 @@ def _compile_action(ctx, tfm, toolchain):
         warning_level = ctx.attr.warning_level,
         nowarn = ctx.attr.nowarn,
         project_sdk = ctx.attr.project_sdk,
+        frameworks = resolve_framework_references(ctx.attr.project_sdk, getattr(ctx.attr, "framework_references", [])),
         root_namespace = ctx.attr.root_namespace,
         scoped_css_tool = ctx.attr._scoped_css_tool,
+        xaml_tool = ctx.attr._xaml_tool,
+        wpf_resources = ctx.files.wpf_resources,
         allow_unsafe_blocks = ctx.attr.allow_unsafe_blocks,
         nullable = ctx.attr.nullable,
+        implicit_usings = ctx.attr.implicit_usings,
+        global_usings = ctx.attr.global_usings,
+        excluded_global_usings = ctx.attr.excluded_global_usings,
         run_analyzers = ctx.attr.run_analyzers,
+        enable_net_analyzers = resolve_enable_net_analyzers(ctx),
+        enforce_code_style_in_build = resolve_enforce_code_style_in_build(ctx),
+        analysis_mode = ctx.attr.analysis_mode,
         is_analyzer = ctx.attr.is_analyzer,
         is_language_specific_analyzer = ctx.attr.is_language_specific_analyzer,
         analyzer_configs = ctx.files.analyzer_configs,
         compiler_options = ctx.attr.compiler_options,
         interceptors_namespaces = ctx.attr.interceptors_namespaces,
+        excluded_analyzers = ctx.attr.excluded_analyzers,
+        enable_request_delegate_generator = ctx.attr.enable_request_delegate_generator,
+        enable_configuration_binding_generator = ctx.attr.enable_configuration_binding_generator,
         is_windows = targets_windows(ctx),
     )
 
@@ -72,9 +94,9 @@ def _library_impl(ctx):
 
 csharp_library = rule(
     _library_impl,
-    doc = "Compile a C# DLL",
+    doc = "Compiles a C# library.",
     attrs = CSHARP_LIBRARY_COMMON_ATTRS,
     executable = False,
-    toolchains = ["//dotnet:toolchain_type"],
+    toolchains = ["//dotnet/toolchain:toolchain_type"],
     cfg = tfm_transition,
 )

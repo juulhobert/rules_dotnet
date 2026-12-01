@@ -1,6 +1,6 @@
-"""Public API surface is re-exported here.
+"""The public API of rules_dotnet.
 
-Users should not load files under "/dotnet"
+Load the rules from here rather than from `//dotnet/private`.
 """
 
 load(
@@ -14,6 +14,14 @@ load(
 load(
     "//dotnet/private/rules/common:embed_sources.bzl",
     _embed_sources_or_flag = "embed_sources_or_flag",
+)
+load(
+    "//dotnet/private/rules/common:resx.bzl",
+    _resx_resource = "resx_resource",
+)
+load(
+    "//dotnet/private/rules/content_files:content_files.bzl",
+    _dotnet_content_files = "dotnet_content_files",
 )
 load(
     "//dotnet/private/rules/csharp:binary.bzl",
@@ -97,11 +105,11 @@ def _binary(name, rule, kwargs):
         rule(name = name, **kwargs)
 
 def csharp_binary(name, **kwargs):
-    """Builds a C# binary.
+    """Builds a C# executable.
 
-    `project_sdk = "blazorwasm"` builds an application that is served to a
-    browser rather than executed, so it is built by a rule of its own.
-    Dispatching here keeps one public name.
+    With `project_sdk = "blazorwasm"` it builds a Blazor WebAssembly
+    application instead, which runs in a browser: `bazel run` serves it with a
+    development server.
 
     Args:
       name: The target name.
@@ -110,7 +118,7 @@ def csharp_binary(name, **kwargs):
     _binary(name, _csharp_binary, kwargs)
 
 def fsharp_binary(name, **kwargs):
-    """Builds an F# binary.
+    """Builds an F# executable.
 
     See `csharp_binary` for what `project_sdk = "blazorwasm"` changes.
 
@@ -133,7 +141,7 @@ def csharp_library(name, **kwargs):
     _csharp_library(name = name, embed_sources = _embed_sources_or_flag(kwargs.pop("embed_sources", None)), **kwargs)
 
 def csharp_test(name, **kwargs):
-    """Builds a C# test.
+    """Builds a C# executable and runs it as a test.
 
     Args:
       name: The target name.
@@ -151,7 +159,7 @@ def fsharp_library(name, **kwargs):
     _fsharp_library(name = name, embed_sources = _embed_sources_or_flag(kwargs.pop("embed_sources", None)), **kwargs)
 
 def fsharp_test(name, **kwargs):
-    """Builds an F# test.
+    """Builds an F# executable and runs it as a test.
 
     Args:
       name: The target name.
@@ -168,5 +176,7 @@ import_dll = _import_dll
 nuget_repo = _nuget_repo
 nuget_archive = _nuget_archive
 dotnet_tool = _dotnet_tool
+dotnet_content_files = _dotnet_content_files
 nuget_pack = _nuget_pack
 nuget_push = _nuget_push
+resx_resource = _resx_resource
